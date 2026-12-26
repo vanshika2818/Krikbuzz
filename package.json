@@ -1,0 +1,44 @@
+{
+  "name": "krikbuzz-live",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "engines": {
+    "node": ">=20.19.0"
+  },
+  "scripts": {
+    "dev": "concurrently -k -n api,web -c blue,green \"npm:dev:server\" \"npm:dev:client\"",
+    "predev": "npm run db:generate",
+    "dev:server": "node --watch server/index.js",
+    "dev:client": "node scripts/wait-for-api.js && vite --host 127.0.0.1",
+    "build": "vite build",
+    "prestart": "npm run db:generate",
+    "start": "node server/index.js",
+    "db:generate": "node scripts/prisma-cli.js generate",
+    "db:validate": "node scripts/prisma-cli.js validate",
+    "db:migrate:dev": "node scripts/prisma-cli.js migrate dev",
+    "db:migrate:deploy": "node scripts/prisma-cli.js migrate deploy",
+    "db:seed": "node scripts/prisma-cli.js db seed",
+    "db:import-json": "node scripts/import-json-to-postgres.js",
+    "db:smoke": "node scripts/smoke-postgres.js"
+  },
+  "prisma": {
+    "seed": "node prisma/seed.js"
+  },
+  "dependencies": {
+    "@prisma/client": "^6.19.3",
+    "bcryptjs": "^2.4.3",
+    "dotenv": "^16.4.7",
+    "express": "^4.21.2",
+    "jsonwebtoken": "^9.0.2",
+    "react": "^18.3.1",
+    "react-dom": "^18.3.1",
+    "ws": "^8.18.0"
+  },
+  "devDependencies": {
+    "@vitejs/plugin-react": "^4.3.4",
+    "concurrently": "^9.1.2",
+    "prisma": "^6.19.3",
+    "vite": "^6.0.5"
+  }
+}
