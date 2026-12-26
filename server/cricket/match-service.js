@@ -37,7 +37,7 @@ export async function getScore(prisma, matchId = 'demo') {
   const match = await prisma.match.findUnique({ where: { id: matchId }, include: { homeTeam: true, awayTeam: true } });
   if (!match) return null;
   const cycle = await prisma.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId, cycleNumber: match.currentCycle } }, include: { innings: { where: { inningsNumber: match.currentInnings } } } });
-  const innings = cycle?.innings[0]; if (!cycle || !innings) throw new Error(`Match ${matchId} has no active innings.`);
+  const innings = cycle?.innings[0]; if (!cycle || !innings) throw Object.assign(new Error('Match state is initializing.'), { code: 'DEMO_NOT_READY' });
   const [recentRows, commentaryRows, previousCycles, inningsBalls] = await Promise.all([
     prisma.ball.findMany({ where: { inningsId: innings.id }, orderBy: { seq: 'desc' }, take: 12, include: { batter: true, nonStriker: true, bowler: true, dismissedPlayer: true, matchCycle: { select: { cycleNumber: true } }, innings: { select: { inningsNumber: true } } } }),
     prisma.commentary.findMany({ where: { inningsId: innings.id }, orderBy: { ball: { seq: 'desc' } }, take: 8, include: { ball: { select: { seq: true, over: true, ballNumber: true } } } }),

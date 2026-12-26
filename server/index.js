@@ -7,7 +7,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import bcrypt from 'bcryptjs';
-import { prisma } from './db.js';
+import { isTransientDatabaseError, logDatabaseFailure, prisma, retryTransientDatabase } from './db.js';
 import { ensureDemo } from './demo-seed.js';
 import { generateBall, getScore, serializeBall, predictionBucketFromIndex } from './cricket/match-service.js';
 import { AUTH_TOKEN_TTL_SECONDS, createAuthMiddleware, createAuthSession, requireRole, signAuthToken } from './auth.js';
@@ -16,6 +16,10 @@ import { rateLimit } from './rate-limit.js';
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
 const server = createServer(app);
+server.on('error', (error) => {
+  console.error(JSON.stringify({ level: 'error', event: 'http_server_failed', code: typeof error?.code === 'string' ? error.code : 'UNKNOWN' }));
+  if (!server.listening) { shuttingDown = true; process.exitCode = 1; }
+});
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
 const port = Number(process.env.PORT || 4000);
 const secret = process.env.JWT_SECRET;
@@ -29,6 +33,9 @@ const signupRateLimit = rateLimit({ limit: 5, windowMs: 15 * 60_000, message: 'T
 const loginRateLimit = rateLimit({ limit: 10, windowMs: 15 * 60_000, message: 'Too many login attempts. Try again later.' });
 let simulatorTimer;
 let shuttingDown = false;
+let demoReady = false;
+let simulatorFailures = 0;
+let readinessProbe;
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
@@ -61,8 +68,9 @@ const broadcast = (type, payload) => {
 };
 const dbError = (error, res) => {
   if (error?.code === 'P2002') return res.status(409).json({ error: 'That record already exists.' });
-  console.error('Database request failed:', error?.code || error?.name || 'unknown');
-  return res.status(500).json({ error: 'The database request failed.' });
+  if (error?.code === 'DEMO_NOT_READY') return res.status(503).json({ error: 'The demo match is initializing.' });
+  logDatabaseFailure('database_request_failed', error);
+  return res.status(isTransientDatabaseError(error) ? 503 : 500).json({ error: isTransientDatabaseError(error) ? 'The database is temporarily unavailable.' : 'The database request failed.' });
 };
 const getLeaderboard = async (id) => {
   const grouped = await prisma.prediction.groupBy({
@@ -76,11 +84,21 @@ const getLeaderboard = async (id) => {
     .sort((a, b) => b.points - a.points || a.name.localeCompare(b.name)).slice(0, 10);
 };
 
-app.get('/api/health', async (_req, res) => {
+app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
+
+app.get('/api/ready', async (_req, res) => {
   try {
-    await prisma.$queryRaw`SELECT 1`;
-    res.json({ status: 'ok' });
-  } catch {
+    if (!readinessProbe) {
+      const probe = retryTransientDatabase(() => prisma.$queryRaw`SELECT 1`, { attempts: 2, baseDelayMs: 200, maxDelayMs: 500 });
+      readinessProbe = probe.finally(() => { readinessProbe = undefined; });
+    }
+    let timeout;
+    try {
+      await Promise.race([readinessProbe, new Promise((_, reject) => { timeout = setTimeout(() => reject(Object.assign(new Error('Readiness probe timed out.'), { code: 'DB_READINESS_TIMEOUT' })), 5_000); })]);
+    } finally { clearTimeout(timeout); }
+    res.json({ status: 'ready' });
+  } catch (error) {
+    logDatabaseFailure('readiness_check_failed', error);
     res.status(503).json({ status: 'unavailable' });
   }
 });
@@ -346,7 +364,7 @@ wss.on('connection', (ws, _req, since) => {
       ws.catchingUp = false;
       for (const event of buffered) send(ws, event.type, event.payload);
     } catch (error) {
-      console.error('WebSocket catch-up failed:', error?.code || error?.name || 'unknown');
+      logDatabaseFailure('websocket_catchup_failed', error);
       transmit(ws, 'error', { message: 'Could not replay the match feed.' });
       ws.close(1011, 'Replay failed');
     }
@@ -366,8 +384,6 @@ async function main() {
   if (typeof secret !== 'string' || Buffer.byteLength(secret, 'utf8') < 32) {
     throw new Error('JWT_SECRET must be configured with at least 32 bytes before starting Krikbuzz.');
   }
-  await prisma.$connect();
-  await ensureDemo(prisma);
   server.listen(port, '127.0.0.1', () => {
     console.log(`Krikbuzz PostgreSQL API and WebSocket listening on http://127.0.0.1:${port}`);
     void runSimulatorTick();
@@ -376,6 +392,10 @@ async function main() {
 
 async function runSimulatorTick() {
   try {
+    if (!demoReady) {
+      await retryTransientDatabase(() => ensureDemo(prisma), { attempts: 3, baseDelayMs: 300, maxDelayMs: 1_500 });
+      demoReady = true;
+    }
     const result = await generateBall(prisma, instanceId, matchId);
     if (!result || shuttingDown) return;
     if (result.ball) broadcast('ball', { ball: result.ball });
@@ -385,9 +405,17 @@ async function runSimulatorTick() {
     if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.score?.innings });
     if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
     if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+    simulatorFailures = 0;
   } catch (error) {
-    console.error('Simulator tick failed:', error?.code || error?.name || 'database error');
-  } finally { if (!shuttingDown) simulatorTimer = setTimeout(runSimulatorTick, 2_500); }
+    simulatorFailures += 1;
+    logDatabaseFailure('simulator_tick_failed', error);
+  } finally {
+    if (!shuttingDown) {
+      const exponential = Math.min(30_000, 2_500 * (2 ** Math.min(simulatorFailures, 4)));
+      const delay = simulatorFailures ? Math.round(exponential * (0.8 + Math.random() * 0.4)) : 2_500;
+      simulatorTimer = setTimeout(runSimulatorTick, delay);
+    }
+  }
 }
 
 async function shutdown() {
@@ -399,8 +427,8 @@ async function shutdown() {
     await prisma.match.updateMany({
       where: { id: matchId, simulatorLeaseOwner: instanceId },
       data: { simulatorLeaseOwner: null, simulatorLeaseUntil: null },
-    }).catch(() => {});
-    await prisma.$disconnect();
+    }).catch((error) => logDatabaseFailure('simulator_lease_release_failed', error));
+    await prisma.$disconnect().catch((error) => logDatabaseFailure('database_disconnect_failed', error));
     process.exit(0);
   });
   setTimeout(() => process.exit(1), 5_000).unref();
@@ -409,7 +437,7 @@ async function shutdown() {
 process.once('SIGINT', shutdown);
 process.once('SIGTERM', shutdown);
 main().catch(async (error) => {
-  console.error('Krikbuzz startup failed:', error?.code || error?.name || error?.message || 'unknown error');
-  await prisma.$disconnect();
+  logDatabaseFailure('server_start_failed', error);
+  await prisma.$disconnect().catch((disconnectError) => logDatabaseFailure('database_disconnect_failed', disconnectError));
   process.exitCode = 1;
 });

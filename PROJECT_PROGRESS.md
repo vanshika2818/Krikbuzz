@@ -103,6 +103,37 @@ Prisma currently emits a deprecation warning for the Prisma 6 `package.json#pris
 
 ### Remaining issues
 
-- Apply the additive migration once PostgreSQL is reachable, then run the isolated auth suite and database smoke suite before relying on the new runtime service.
+- The migration was applied to the configured `public` schema; the later blocker is intermittent DNS reachability, not a pending schema change.
 - The probability generator uses coarse role-based abilities and phase/chase aggression; no player-specific ability ratings are stored yet.
 - Run-out crossing/overthrow edge cases and uncommon dismissals are simplified as documented in `CRICKET_ENGINE.md`.
+
+## Phase 4.1: PostgreSQL connectivity and dashboard recovery
+
+**Status: Reliability changes implemented and unit/integration checks passed. Full live-feed timing verification remains externally blocked by intermittent DNS failures.**
+
+### Diagnosis
+
+- Sanitized inspection showed the runtime `DATABASE_URL` uses the Neon `-pooler` hostname, `DIRECT_URL` uses the direct hostname, and both require TLS. Neither URL initially specified explicit Prisma pool/connect timeouts.
+- Node DNS lookup returned `EAI_AGAIN` for both hosts on repeated checks. Prisma surfaced P1001. The Neon status page reported all systems operational at investigation time. This establishes a temporary resolver/network-path failure in this environment; it does not establish a Neon compute suspension or connection exhaustion.
+- Prisma remained a singleton. No evidence of duplicate Prisma clients or P2024 pool exhaustion was found.
+
+### Changes
+
+- Added pooled connection defaults: limit 5, pool timeout 15 seconds, connect timeout 30 seconds, all configurable by `DB_*` environment values.
+- Kept liveness available without PostgreSQL and added `/api/ready` with a coalesced, bounded database probe.
+- Added transient error classification (including Prisma initialization errors without a surfaced P-code), bounded exponential retry with jitter for readiness/bootstrap only, structured sanitized error logs, and a single simulator recovery timer with capped backoff.
+- The simulator does not retry a delivery transaction. It publishes only after commit and a successful post-commit snapshot; the next tick resumes from the persisted sequence under the advisory lock.
+- Added frontend stale-data messaging, preserved last-known score state, bounded snapshot retry, and exponential WebSocket reconnect.
+- Added `npm run test:db-reliability` and an isolated `npm run verify:live-feed` command.
+
+### Verification
+
+- `npm run db:validate`, `npm run db:generate`, `npm run test:auth`, `npm run test:cricket`, `npm run test:db-reliability`, and `npm run build` passed.
+- The auth suite verified health/readiness, demo startup, authentication, simulator writes, and persisted WebSocket replay in a temporary schema; cleanup passed.
+- The isolated 30-delivery command first failed migration with P1001 and could not verify cleanup during that outage. A later retry applied the temporary schema and cleaned it successfully, but no 30-ball sample arrived before the verification timeout; no delivery intervals were collected.
+- The healthy-database live dashboard and refresh restoration remain unverified in this pass. The outage dashboard showed `RECONNECTING` and the last-score fallback; the browser console had no warning/error entries. No healthy-database console result is claimed.
+- `npm run test:db-outage` passed against a deliberately invalid database hostname after the classifier update: liveness stayed HTTP 200, readiness returned HTTP 503, the server process remained alive, and no delivery event was broadcast without persistence.
+
+### Remaining action
+
+Retry `npm run db:smoke` and `npm run verify:live-feed` after DNS resolves. If `EAI_AGAIN` persists while Neon reports operational, check the local DNS resolver, VPN/firewall path, and outbound TCP 5432. The app’s connection configuration, liveness endpoint, and simulator recovery behavior are now in place.

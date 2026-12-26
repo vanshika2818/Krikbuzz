@@ -106,13 +106,15 @@ try {
   for (let attempt = 0; attempt < 60; attempt += 1) {
     if (appProcess.exitCode !== null) throw new Error(`Test API exited before startup (${appProcess.exitCode}).`);
     try {
-      const response = await fetch(`${base}/api/health`);
-      if (response.ok && (await response.json()).status === 'ok') { ready = true; break; }
+      const [healthResponse, readyResponse, matchResponse] = await Promise.all([
+        fetch(`${base}/api/health`), fetch(`${base}/api/ready`), fetch(`${base}/api/matches/demo`),
+      ]);
+      if (healthResponse.ok && (await healthResponse.json()).status === 'ok' && readyResponse.ok && matchResponse.ok) { ready = true; break; }
     } catch {}
     await new Promise((resolve) => setTimeout(resolve, 500));
   }
   assert.equal(ready, true, 'isolated API became ready');
-  pass('API started against the isolated schema');
+  pass('API liveness/readiness and demo match became available against the isolated schema');
 
   const password = `Fan-${randomBytes(12).toString('base64url')}-Blue`;
   const email = `auth-${randomUUID()}@example.invalid`;
@@ -191,15 +193,22 @@ try {
   assert.ok(chatHistory.body.some((entry) => entry.id === fanChat.body.id));
   pass('chat posting requires a fan token while chat history stays public');
 
-  const scoreForPrediction = await (await request(base, '/api/matches/demo')).json();
-  const nextOver = scoreForPrediction.lastBalls.length ? scoreForPrediction.lastBalls.at(-1).over + 2 : 1;
+  let scoreForPrediction = await (await request(base, '/api/matches/demo')).json();
+  let nextOver = scoreForPrediction.lastBalls.length ? scoreForPrediction.lastBalls.at(-1).over + 2 : 1;
   const guestPrediction = await parsed(await request(base, '/api/matches/demo/predictions', {
     method: 'POST', body: { over: nextOver, bucket: 0 },
   }));
   assert.equal(guestPrediction.status, 401);
-  const fanPrediction = await parsed(await request(base, '/api/matches/demo/predictions', {
-    method: 'POST', token: signup.body.token, body: { over: nextOver, bucket: 0 },
-  }));
+  let fanPrediction;
+  for (let attempt = 0; attempt < 5; attempt += 1) {
+    fanPrediction = await parsed(await request(base, '/api/matches/demo/predictions', {
+      method: 'POST', token: signup.body.token, body: { over: nextOver, bucket: 0 },
+    }));
+    if (fanPrediction.status === 201) break;
+    assert.equal(fanPrediction.status, 409);
+    scoreForPrediction = await (await request(base, '/api/matches/demo')).json();
+    nextOver = scoreForPrediction.lastBalls.length ? scoreForPrediction.lastBalls.at(-1).over + 2 : 1;
+  }
   assert.equal(fanPrediction.status, 201);
   const duplicatePrediction = await parsed(await request(base, '/api/matches/demo/predictions', {
     method: 'POST', token: signup.body.token, body: { over: nextOver, bucket: 1 },

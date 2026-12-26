@@ -23,7 +23,10 @@
     "db:smoke": "node scripts/test-auth.js",
     "admin:create": "node scripts/create-admin.js",
     "test:auth": "node scripts/test-auth.js",
-    "test:cricket": "node scripts/test-cricket.js"
+    "test:cricket": "node scripts/test-cricket.js",
+    "test:db-reliability": "node scripts/test-db-reliability.js",
+    "verify:live-feed": "node scripts/verify-live-feed.js",
+    "test:db-outage": "node scripts/test-db-outage.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

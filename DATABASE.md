@@ -1,6 +1,6 @@
 # Krikbuzz PostgreSQL Architecture
 
-Krikbuzz uses PostgreSQL through Prisma ORM 6.19.3. PostgreSQL is the runtime source of truth for users, match state, innings, deliveries, predictions, chat, and commentary. The server has no JSON fallback. It refuses to start if `DATABASE_URL` is not configured or the database cannot be reached.
+Krikbuzz uses PostgreSQL through Prisma ORM 6.19.3. PostgreSQL is the runtime source of truth for users, match state, innings, deliveries, predictions, chat, and commentary. The server has no JSON fallback. It refuses to start if `DATABASE_URL` is missing, but it now keeps the HTTP liveness endpoint available when PostgreSQL is temporarily unreachable. The simulator and bootstrap retry on a single backoff schedule; database-backed routes return a sanitized 503 when a connection failure is transient.
 
 ## Entity relationship diagram
 
@@ -165,7 +165,22 @@ The JSON importer is a separate, explicit command. It first copies `data/demo.js
 
 ## Connection pooling
 
-Prisma Client 6 uses its query-engine-managed PostgreSQL pool. For Neon, the application URL should be the pooled endpoint and the migration URL should be the direct endpoint. `connection_limit=5` in the example is a per-process pool cap; adjust it to the Neon plan and the number of API processes. Keep `DIRECT_URL` available to Prisma CLI operations. The migration uses the direct connection instead of trying to run DDL through the transaction pooler.
+Prisma Client 6 uses its query-engine-managed PostgreSQL pool. For Neon, the application URL should use the pooled `-pooler` hostname and the migration URL should use the direct hostname. The client reuses one Prisma instance per process. If absent from `DATABASE_URL`, runtime defaults add `connection_limit=5`, `pool_timeout=15`, and `connect_timeout=30`; the settings can be changed with `DB_CONNECTION_LIMIT`, `DB_POOL_TIMEOUT_SECONDS`, and `DB_CONNECT_TIMEOUT_SECONDS`. Keep `DIRECT_URL` available to Prisma CLI operations. Migrations use the direct connection rather than running DDL through the transaction pooler.
+
+The Neon connection parameters do not repair DNS outages. During the Phase 4.1 investigation, both configured hostnames intermittently returned Node DNS `EAI_AGAIN`; Prisma then reported P1001. The pooled hostname and direct hostname were both in the correct forms, and their sanitized query options showed TLS required. The runtime URL was missing explicit pool and connection timeouts, so the defaults above now provide more time for compute activation and put a cap on per-process connections. There was no P2024 evidence of connection-pool exhaustion. Neon's status page reported all systems operational during the check, so the evidence points to a transient local/resolver path issue rather than a confirmed regional Neon incident. A cold compute remains possible but was not established as the cause.
+
+Neon documents that compute can scale to zero after inactivity and that Prisma's default connection timeout is five seconds; its Prisma guidance recommends a longer `connect_timeout` for cold-start latency. The 30-second default here follows that guidance, while `pool_timeout` follows Prisma's documented v6 URL setting. See [Neon with Prisma v6](https://www.prisma.io/docs/orm/v6/overview/databases/neon), [Prisma v6 connection pools](https://www.prisma.io/docs/orm/v6/prisma-client/setup-and-configuration/databases-connections/connection-pool), and [Neon's status page](https://neonstatus.com/).
+
+## Liveness, readiness, and recovery
+
+- `GET /api/health` is a liveness check and always returns HTTP 200 with exactly `{"status":"ok"}`. It does not claim the database is available.
+- `GET /api/ready` runs `SELECT 1`, coalesces concurrent probes, and returns `{"status":"ready"}` with HTTP 200 or `{"status":"unavailable"}` with HTTP 503. It exposes no connection details.
+- The HTTP server listens before demo bootstrap. A transient database failure does not crash the server. Bootstrap uses bounded transient-only retries; the simulator then uses one recursive timer with exponential backoff and jitter, capped at 30 seconds after repeated failures.
+- `P1001`, DNS/network errors, connection-closed errors, Prisma pool-timeout `P2024`, and Prisma client initialization failures without a surfaced code are treated as transient. Structured logs contain only an event name, a sanitized error code, and a retryable flag; WebSocket replay failures use the same sanitized logger.
+- Delivery transactions are not blindly retried. A tick broadcasts only after commit and after the post-commit score snapshot succeeds. If a connection drops after commit, the next tick reads `Match.currentSequence` and persisted innings state under the advisory lock; WebSocket replay can recover the committed delivery without allocating the same sequence again.
+- Auth, prediction, and other non-idempotent writes are never wrapped in automatic retry. Readiness and idempotent demo bootstrap may retry.
+
+If DNS continues returning `EAI_AGAIN` for both connection hosts while Neon's status page is operational, test the same hostnames from another network or resolver, check VPN/firewall DNS forwarding, and confirm outbound TCP 5432 is allowed. Then run `npm run db:smoke` and `npm run verify:live-feed` again. Do not rotate or paste database credentials as a DNS troubleshooting step.
 
 ## Match sequence and restart recovery
 

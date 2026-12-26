@@ -59,7 +59,7 @@ See [DATABASE.md](./DATABASE.md) for Neon configuration, the schema diagram, mig
 
 ## API surface
 
-- `GET /api/health`
+- `GET /api/health` (liveness) and `GET /api/ready` (database readiness)
 - `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
 - `GET /api/matches`, `GET /api/matches/:id`, `GET /api/matches/:id/balls?since=0`
 - `WS /ws?matchId=demo&since=0`
