@@ -100,10 +100,15 @@ model MatchCycle {
   cycleNumber  Int
   status       CycleStatus @default(IN_PROGRESS)
   winnerTeamId String?
+  tossWinnerTeamId String?
+  tossDecision String?
+  result String?
+  resultMargin Int?
   startedAt    DateTime    @default(now())
   completedAt  DateTime?
   match        Match       @relation(fields: [matchId], references: [id], onDelete: Cascade)
   winner       Team?       @relation("CycleWinner", fields: [winnerTeamId], references: [id], onDelete: SetNull)
+  tossWinner   Team?       @relation("CycleTossWinner", fields: [tossWinnerTeamId], references: [id], onDelete: SetNull)
   innings      Innings[]
   balls        Ball[]
   predictions  Prediction[]
@@ -122,6 +127,7 @@ model Team {
   homeMatches    Match[]     @relation("HomeTeam")
   awayMatches    Match[]     @relation("AwayTeam")
   wonCycles      MatchCycle[] @relation("CycleWinner")
+  tossesWon      MatchCycle[] @relation("CycleTossWinner")
   battingInnings Innings[]   @relation("BattingTeam")
   bowlingInnings Innings[]   @relation("BowlingTeam")
 }
@@ -136,6 +142,7 @@ model Player {
   ballsAsBatter     Ball[] @relation("Batter")
   ballsAsNonStriker Ball[] @relation("NonStriker")
   ballsAsBowler     Ball[] @relation("Bowler")
+  dismissals        Ball[] @relation("DismissedPlayer")
 
   @@unique([teamId, name])
   @@unique([teamId, battingOrder])
@@ -180,6 +187,14 @@ model Ball {
   bowlerId          String
   batterRuns        Int          @default(0)
   extras            Int          @default(0)
+  wideRuns          Int          @default(0)
+  noBallRuns        Int          @default(0)
+  byeRuns           Int          @default(0)
+  legByeRuns        Int          @default(0)
+  completedRuns     Int          @default(0)
+  dismissedPlayerId String?
+  freeHitBefore     Boolean      @default(false)
+  freeHitAfter      Boolean      @default(false)
   totalRuns         Int
   deliveryType      DeliveryType @default(LEGAL)
   isLegal           Boolean      @default(true)
@@ -193,6 +208,7 @@ model Ball {
   innings           Innings      @relation(fields: [inningsId], references: [id], onDelete: Cascade)
   batter            Player       @relation("Batter", fields: [batterId], references: [id], onDelete: Restrict)
   nonStriker        Player?      @relation("NonStriker", fields: [nonStrikerId], references: [id], onDelete: SetNull)
+  dismissedPlayer   Player?      @relation("DismissedPlayer", fields: [dismissedPlayerId], references: [id], onDelete: SetNull)
   bowler            Player       @relation("Bowler", fields: [bowlerId], references: [id], onDelete: Restrict)
   commentary        Commentary?
 

@@ -48,7 +48,7 @@ npm run db:migrate:dev    # Create/apply a development migration
 npm run db:migrate:deploy # Apply committed migrations
 npm run db:seed           # Idempotently create demo teams, players, match and first innings
 npm run db:import-json    # Import retained JSON data once or safely repeat
-npm run db:smoke          # Exercise PostgreSQL-backed API paths; removes its temporary account
+npm run db:smoke          # Run the isolated PostgreSQL API/WebSocket smoke and auth checks
 npm run test:auth         # Full auth/RBAC/WebSocket suite in a temporary isolated PostgreSQL schema
 npm run admin:create      # Provision one new ADMIN account from ADMIN_* environment variables
 npm run build             # Build the frontend
@@ -75,3 +75,9 @@ Frontend API and WebSocket URLs use `VITE_API_URL` and `VITE_WS_URL`. Leave them
 ## Current feature scope
 
 Commentary is deterministic template text and Ask the Match uses backend match data with a small set of supported intents. External AI, Redis, AI moderation, PWA/offline, voice, and push notifications are not implemented in this phase.
+
+## Cricket scoring engine
+
+The always-live `demo` is a simulated T20 match. It now uses a deterministic scoring state transition with weighted seeded delivery generation, separate extras, free-hit tracking, strike changes, player scorecards, and automatic innings/cycle progression. The additive migration is `20261227100000_cricket_engine`; run `npm run db:migrate:deploy` before starting the updated server. Read [CRICKET_ENGINE.md](./CRICKET_ENGINE.md) for rule details and known simplifications.
+
+New read-only endpoints: `GET /api/matches/:id/scorecard`, `/stats`, `/innings`, and `/history`. Run `npm run test:cricket` for scoring tests and 1,000 seeded in-memory full-match simulations. Legacy player-level stats are not reconstructed when older delivery rows lack those facts.

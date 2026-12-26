@@ -1,4 +1,5 @@
-import { demoTeams, initialSimulatorState } from './demo-data.js';
+import { demoTeams } from './demo-data.js';
+import { createInitialEngineState } from './cricket/match-service.js';
 
 export async function ensureDemo(prisma) {
   for (const team of demoTeams) {
@@ -22,15 +23,15 @@ export async function ensureDemo(prisma) {
     update: {},
   });
   let cycle = await prisma.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId: 'demo', cycleNumber: match.currentCycle } } });
-  if (!cycle) cycle = await prisma.matchCycle.create({ data: { id: `demo-cycle-${match.currentCycle}`, matchId: 'demo', cycleNumber: match.currentCycle, status: 'IN_PROGRESS' } });
+  if (!cycle) cycle = await prisma.matchCycle.create({ data: { id: `demo-cycle-${match.currentCycle}`, matchId: 'demo', cycleNumber: match.currentCycle, status: 'IN_PROGRESS', tossWinnerTeamId: 'india', tossDecision: 'BAT' } });
   const existingInnings = await prisma.innings.findUnique({ where: { matchCycleId_inningsNumber: { matchCycleId: cycle.id, inningsNumber: match.currentInnings } } });
   if (!existingInnings) {
-    const battingTeamId = match.currentInnings === 1 ? 'india' : 'australia';
+    const battingTeamId = match.currentInnings === 1 ? (cycle.tossDecision === 'BOWL' ? 'australia' : cycle.tossWinnerTeamId || 'india') : (cycle.tossDecision === 'BOWL' ? cycle.tossWinnerTeamId || 'india' : cycle.tossWinnerTeamId === 'australia' ? 'india' : 'australia');
     const bowlingTeamId = battingTeamId === 'india' ? 'australia' : 'india';
     await prisma.innings.create({ data: {
       id: `demo-cycle-${match.currentCycle}-innings-${match.currentInnings}`,
       matchCycleId: cycle.id, inningsNumber: match.currentInnings, battingTeamId, bowlingTeamId,
-      simulatorState: initialSimulatorState(battingTeamId),
+      simulatorState: createInitialEngineState(battingTeamId, bowlingTeamId, match.currentSequence),
     } });
   }
   return match;

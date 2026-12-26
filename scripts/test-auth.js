@@ -207,7 +207,12 @@ try {
   assert.equal(duplicatePrediction.status, 409);
   const publicLeaderboard = await parsed(await request(base, '/api/matches/demo/leaderboard'));
   assert.equal(publicLeaderboard.status, 200);
+  const settledPrediction = await prisma.prediction.findFirst({ where: { userId: signup.body.user.id, settlementStatus: 'PENDING' } });
+  await prisma.prediction.update({ where: { id: settledPrediction.id }, data: { actualRuns: 4, awardedPoints: 10, settlementStatus: 'SETTLED' } });
+  const settledLeaderboard = await parsed(await request(base, '/api/matches/demo/leaderboard'));
+  assert.ok(settledLeaderboard.body.some((entry) => entry.name === 'Auth Test Fan' && entry.points === 10));
   pass('predictions require auth, reject duplicates, and public leaderboard remains readable');
+  pass('settled prediction points persist and appear on the leaderboard');
 
   const noAdmin = await parsed(await request(base, '/api/matches/demo/simulate', { method: 'POST' }));
   const fanAdmin = await parsed(await request(base, '/api/matches/demo/simulate', { method: 'POST', token: login.body.token }));

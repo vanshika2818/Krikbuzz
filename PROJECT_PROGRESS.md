@@ -78,3 +78,31 @@ Prisma currently emits a deprecation warning for the Prisma 6 `package.json#pris
 - The bearer token remains in `localStorage` to preserve the current API contract; a successful XSS could read it.
 - Tokens last 15 minutes with no refresh flow. Users sign in again after expiry.
 - Password recovery, MFA, admin management UI, and scheduled expired-session cleanup are not implemented.
+
+## Phase 4: Cricket simulation and scoring engine
+
+**Status: Core engine, migration, isolated PostgreSQL integration, and build implemented. The configured runtime PostgreSQL endpoint later became unreachable (Prisma P1001), so the persistent local server/browser verification remains incomplete. Changes remain uncommitted.**
+
+### Implemented
+
+- Added a pure delivery state transition, seeded phase-weighted outcome generation, rate/overs helpers, batting and bowling figures, partnerships, fall of wickets, and innings result helpers under `server/cricket/`.
+- Replaced the inline simulator with the engine-backed transaction path while retaining the PostgreSQL advisory lock, persisted match sequence, lease, and post-commit WebSocket broadcasts.
+- Added the additive Prisma migration `20261227100000_cricket_engine` for extras, completed runs, dismissal/free-hit state, toss, and cycle result fields. No reset or data rewrite was run.
+- Added scorecard, stats, innings, and history read routes; updated the guest dashboard with live scorecard figures and simulated-match labeling.
+- Changed the timer to a non-overlapping recursive schedule.
+- Added 37 deterministic scoring checks and 1,000 in-memory seeded full matches with score, wicket, ball, and bowler-delivery invariants.
+- Added `CRICKET_ENGINE.md` and this phase record.
+
+### Verification
+
+- `npm run test:cricket`: 37 deterministic checks passed; 1,000/1,000 full matches passed; 0 invariant failures; 16 ties; mean combined runs 395.8; mean wickets 8.3; about 19 seconds.
+- `npm run db:validate`, `npm run db:generate`, and `npm run build` passed.
+- `npm run db:smoke` passed against a unique temporary PostgreSQL schema, including migration application, API startup, admin simulation, persisted WebSocket replay, prediction settlement/leaderboard, auth checks, and schema cleanup.
+- `npm run db:migrate:deploy` first hit a transient P1001, then succeeded and applied only `20261227100000_cricket_engine` to the configured `public` schema. No reset was run.
+- Local server startup succeeded on port 4102 with a process-only `DATABASE_URL=DIRECT_URL` override, and `/api/health` returned `{"status":"ok"}`. The subsequent match snapshot failed because the configured Neon connection became unreachable (P1001); the dashboard rendered but showed replayed ball data without a successful snapshot. Full runtime/browser verification remains incomplete.
+
+### Remaining issues
+
+- Apply the additive migration once PostgreSQL is reachable, then run the isolated auth suite and database smoke suite before relying on the new runtime service.
+- The probability generator uses coarse role-based abilities and phase/chase aggression; no player-specific ability ratings are stored yet.
+- Run-out crossing/overthrow edge cases and uncommon dismissals are simplified as documented in `CRICKET_ENGINE.md`.

@@ -9,7 +9,7 @@ import { WebSocketServer } from 'ws';
 import bcrypt from 'bcryptjs';
 import { prisma } from './db.js';
 import { ensureDemo } from './demo-seed.js';
-import { generateBall, getScore, serializeBall, predictionBucketFromIndex } from './match-service.js';
+import { generateBall, getScore, serializeBall, predictionBucketFromIndex } from './cricket/match-service.js';
 import { AUTH_TOKEN_TTL_SECONDS, createAuthMiddleware, createAuthSession, requireRole, signAuthToken } from './auth.js';
 import { rateLimit } from './rate-limit.js';
 
@@ -102,6 +102,23 @@ app.get('/api/matches/:id', async (req, res) => {
     if (!score) return res.status(404).json({ error: 'Match not found.' });
     res.json(score);
   } catch (error) { dbError(error, res); }
+});
+
+app.get('/api/matches/:id/scorecard', async (req, res) => {
+  try { const score = await getScore(prisma, req.params.id); if (!score) return res.status(404).json({ error: 'Match not found.' }); res.json(score.scorecard || { available: false, reason: 'Detailed player statistics are unavailable for this legacy innings.' }); }
+  catch (error) { dbError(error, res); }
+});
+app.get('/api/matches/:id/stats', async (req, res) => {
+  try { const score = await getScore(prisma, req.params.id); if (!score) return res.status(404).json({ error: 'Match not found.' }); res.json({ runs: score.runs, wickets: score.wickets, legalBalls: score.legalBalls, overs: score.overs, runRate: score.runRate, requiredRunRate: score.requiredRunRate, target: score.target, extras: score.extras, partnership: score.partnership, fallOfWickets: score.fallOfWickets, lastWicket: score.lastWicket, matchPhase: score.matchPhase, matchResult: score.matchResult }); }
+  catch (error) { dbError(error, res); }
+});
+app.get('/api/matches/:id/innings', async (req, res) => {
+  try { const rows = await prisma.innings.findMany({ where: { matchCycle: { matchId: req.params.id } }, orderBy: [{ matchCycle: { cycleNumber: 'desc' } }, { inningsNumber: 'asc' }], include: { matchCycle: { select: { cycleNumber: true, status: true, result: true, resultMargin: true, winnerTeamId: true } } } }); res.json(rows.map((row) => ({ id: row.id, cycle: row.matchCycle.cycleNumber, innings: row.inningsNumber, battingTeamId: row.battingTeamId, bowlingTeamId: row.bowlingTeamId, runs: row.runs, wickets: row.wickets, legalBalls: row.legalBalls, overs: `${Math.floor(row.legalBalls / 6)}.${row.legalBalls % 6}`, target: row.target, status: row.status, result: row.matchCycle.result, resultMargin: row.matchCycle.resultMargin, winnerTeamId: row.matchCycle.winnerTeamId }))); }
+  catch (error) { dbError(error, res); }
+});
+app.get('/api/matches/:id/history', async (req, res) => {
+  try { const cycles = await prisma.matchCycle.findMany({ where: { matchId: req.params.id }, orderBy: { cycleNumber: 'desc' }, take: 50, include: { innings: { orderBy: { inningsNumber: 'asc' }, select: { inningsNumber: true, battingTeamId: true, runs: true, wickets: true, legalBalls: true, target: true, status: true } } } }); res.json(cycles.map((cycle) => ({ cycle: cycle.cycleNumber, status: cycle.status, result: cycle.result, margin: cycle.resultMargin, winnerTeamId: cycle.winnerTeamId, innings: cycle.innings }))); }
+  catch (error) { dbError(error, res); }
 });
 
 app.get('/api/matches/:id/balls', async (req, res) => {
@@ -280,9 +297,14 @@ app.post('/api/matches/:id/simulate', requireAuth, requireRole('admin'), async (
       if (!result) await new Promise((resolve) => setTimeout(resolve, 200));
     }
     if (!result) return res.status(409).json({ error: 'The simulator is currently owned by another server instance.' });
-    broadcast('ball', { ball: result.ball });
-    broadcast('score', { score: result.score });
-    res.json({ ok: true, seq: result.ball.seq });
+    if (result.ball) broadcast('ball', { ball: result.ball });
+    if (result.score) broadcast('score', { score: result.score });
+    if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
+    if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.score?.previousOverRuns });
+    if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.score?.innings });
+    if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
+    if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+    res.json({ ok: true, seq: result.seq, transition: Boolean(result.lifecycle) });
   } catch (error) { dbError(error, res); }
 });
 
@@ -349,7 +371,6 @@ async function main() {
   server.listen(port, '127.0.0.1', () => {
     console.log(`Krikbuzz PostgreSQL API and WebSocket listening on http://127.0.0.1:${port}`);
     void runSimulatorTick();
-    simulatorTimer = setInterval(runSimulatorTick, 2_500);
   });
 }
 
@@ -357,17 +378,22 @@ async function runSimulatorTick() {
   try {
     const result = await generateBall(prisma, instanceId, matchId);
     if (!result || shuttingDown) return;
-    broadcast('ball', { ball: result.ball });
-    broadcast('score', { score: result.score });
+    if (result.ball) broadcast('ball', { ball: result.ball });
+    if (result.score) broadcast('score', { score: result.score });
+    if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
+    if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.score?.previousOverRuns });
+    if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.score?.innings });
+    if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
+    if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
   } catch (error) {
     console.error('Simulator tick failed:', error?.code || error?.name || 'database error');
-  }
+  } finally { if (!shuttingDown) simulatorTimer = setTimeout(runSimulatorTick, 2_500); }
 }
 
 async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
-  clearInterval(simulatorTimer);
+  clearTimeout(simulatorTimer);
   for (const ws of wss.clients) ws.close(1001, 'Server shutting down');
   server.close(async () => {
     await prisma.match.updateMany({

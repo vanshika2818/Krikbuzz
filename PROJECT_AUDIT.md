@@ -217,3 +217,28 @@ WebSocket hub: Redis event fan-out → match rooms → connected clients
 ## Git and workspace finding
 
 The workspace directory does not resolve as its own Git repository. `git -C . rev-parse --show-toplevel` resolves to `/home/vanshika`, and the only configured `origin` is `https://github.com/vanshika2818/Annotex_main.git` for both fetch and push. Git reports `No commits yet on main` and a large set of unrelated untracked paths under the home directory; it does not report tracked project files under this workspace. The requested `Krikbuzz` remote is therefore not connected to this workspace. This audit did not change the remote or stage/push any files.
+
+## Phase 4 addendum — 2026-12-27
+
+The earlier audit's Git paragraph is historical and predates the independent child repository setup. Current phase work is in the Krikbuzz child repository and remains uncommitted; no remote was changed.
+
+### Implemented in this phase
+
+- Pure cricket delivery state transitions, seeded outcome generation, rates, player stats, extras, strike/free-hit logic, partnership and fall-of-wickets state, and result helpers.
+- Transactional integration retaining the match advisory lock, monotonic sequence allocation, prediction settlement, and post-commit WebSocket publishing.
+- New read endpoints for scorecard, statistics, innings, and cycle history; frontend scorecard display and simulated-match label.
+- Additive Prisma migration `20261227100000_cricket_engine` and `npm run test:cricket`.
+
+### Verification and blockers
+
+- 37 deterministic rule checks and 1,000 full in-memory simulations passed with 0 invariant failures (16 ties, mean combined runs 395.8, mean wickets 8.3, ~19 seconds).
+- Prisma schema validation, client generation, and Vite production build passed.
+- `npm run db:smoke` passed in a temporary isolated PostgreSQL schema, including migration application, auth, admin simulator transaction, replayed persisted delivery, prediction settlement/leaderboard, and cleanup.
+- Migration deployment initially returned P1001, then successfully applied `20261227100000_cricket_engine` to the configured `public` schema. No reset was run.
+- Server startup succeeded on port 4102 with a process-only direct-URL override and health returned `{"status":"ok"}`. Match snapshot requests later failed with P1001 when Neon became unreachable. The dashboard rendered, but live snapshot and complete scorecard verification did not pass.
+- `scripts/smoke-postgres.js` still directly targets the configured database; `npm run db:smoke` now invokes the isolated-schema suite instead.
+
+### Remaining engineering concerns
+
+- Player-specific ability ratings are not stored; role-based ability factors and phase/chase aggression are used.
+- Run-out crossing and uncommon cricket edge cases remain simplified as described in `CRICKET_ENGINE.md`.
