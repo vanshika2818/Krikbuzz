@@ -20,6 +20,9 @@ coverage/
 *.backup
 *.dump
 *.dump.*
+*.backup.sql
+*_backup.sql
+*-backup.sql
 *.sql.gz
 *.sqlite
 *.sqlite3
@@ -41,15 +44,27 @@ pnpm-debug.log*
 /temp/
 
 # Credentials and private keys
+.credentials
 .credentials/
+credentials
 credentials/
+credentials.*
+*.credential
+*.credentials
+secrets
 secrets/
+secrets.*
 *.secret
 *.secrets
+*.token
+*.jwt
 *.pem
 *.key
 *.p12
 *.pfx
+*.jks
+*.keystore
+*.ppk
 id_rsa
 id_ed25519
 

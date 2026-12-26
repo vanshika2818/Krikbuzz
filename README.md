@@ -10,7 +10,7 @@ A live cricket match center with a simulated T20, persisted PostgreSQL match sta
 
 ## Configure the database
 
-Copy `.env.example` to `.env`, then set `DATABASE_URL`, `DIRECT_URL`, and a private `JWT_SECRET`. Keep `.env` local; it is ignored by Git.
+Copy `.env.example` to `.env`, then set `DATABASE_URL`, `DIRECT_URL`, and a private `JWT_SECRET` with at least 32 bytes. Keep `.env` local; it is ignored by Git.
 
 For Neon, use its pooled connection string for `DATABASE_URL` and its direct connection string for `DIRECT_URL`. The example file shows the expected shapes without credentials. Prisma uses the pooled URL for application traffic and the direct URL for migration commands.
 
@@ -49,22 +49,26 @@ npm run db:migrate:deploy # Apply committed migrations
 npm run db:seed           # Idempotently create demo teams, players, match and first innings
 npm run db:import-json    # Import retained JSON data once or safely repeat
 npm run db:smoke          # Exercise PostgreSQL-backed API paths; removes its temporary account
+npm run test:auth         # Full auth/RBAC/WebSocket suite in a temporary isolated PostgreSQL schema
+npm run admin:create      # Provision one new ADMIN account from ADMIN_* environment variables
 npm run build             # Build the frontend
 npm start                 # Serve dist/ and the API from port 4000
 ```
 
-See [DATABASE.md](./DATABASE.md) for Neon configuration, the schema diagram, migration workflow, and recovery notes.
+See [DATABASE.md](./DATABASE.md) for Neon configuration, the schema diagram, migration workflow, and recovery notes. See [AUTHENTICATION.md](./AUTHENTICATION.md) for sessions, roles, rate limits, and admin setup.
 
 ## API surface
 
 - `GET /api/health`
-- `POST /api/auth/signup`, `POST /api/auth/login`
+- `POST /api/auth/signup`, `POST /api/auth/login`, `GET /api/auth/me`, `POST /api/auth/logout`
 - `GET /api/matches`, `GET /api/matches/:id`, `GET /api/matches/:id/balls?since=0`
 - `WS /ws?matchId=demo&since=0`
 - `POST /api/matches/:id/predictions`, `GET /api/matches/:id/leaderboard`
 - `GET /api/matches/:id/chat`, `POST /api/matches/:id/chat`
 - `POST /api/matches/:id/ask`
 - `POST /api/matches/:id/simulate` (admin only)
+
+Signup requires a valid email, a name, and a password of 12 or more characters. It always creates a `FAN`. Auth tokens expire after 15 minutes; sign in again when the session expires. Login and signup are rate-limited per IP in each API process.
 
 Frontend API and WebSocket URLs use `VITE_API_URL` and `VITE_WS_URL`. Leave them blank to use the Vite development proxy. `VITE_API_PROXY_TARGET` and `VITE_WS_PROXY_TARGET` configure proxy destinations. Add direct browser origins to `CORS_ORIGINS` when using cross-origin API URLs.
 

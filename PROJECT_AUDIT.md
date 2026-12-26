@@ -2,7 +2,7 @@
 
 **Audit scope:** Read-only inspection of the current workspace project. This report is the only file added for this phase. No application code, Git remotes, or existing files were changed.
 
-> **Phase 2 update:** The initial audit below records the pre-database state and is retained as project history. PostgreSQL is now the runtime source of truth through Prisma 6.19.3; the previous JSON state was imported and retained as a backup. The app, production build/start command, PostgreSQL API smoke checks, and WebSocket replay after restart have since been verified. See [PROJECT_PROGRESS.md](./PROJECT_PROGRESS.md) and [DATABASE.md](./DATABASE.md) for the current implementation and remaining limitations. The old “could not launch”, “no database”, and file-backed persistence statements below no longer describe the current project.
+> **Phase 2 and 3 update:** The initial audit below records the pre-database/pre-auth-hardening state and is retained as project history. PostgreSQL is now the runtime source of truth through Prisma 6.19.3. Authentication now uses expiring, revocable sessions, current database roles, rate limits, and a separate admin provisioning command. The additive session migration and isolated auth suite passed. See [PROJECT_PROGRESS.md](./PROJECT_PROGRESS.md), [DATABASE.md](./DATABASE.md), and [AUTHENTICATION.md](./AUTHENTICATION.md) for current behavior and remaining limitations. Earlier statements about JSON runtime storage, a JWT fallback, no token expiry, and no admin bootstrap are historical.
 
 ## 1. Current implementation status
 

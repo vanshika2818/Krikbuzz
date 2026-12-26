@@ -20,7 +20,9 @@
     "db:migrate:deploy": "node scripts/prisma-cli.js migrate deploy",
     "db:seed": "node scripts/prisma-cli.js db seed",
     "db:import-json": "node scripts/import-json-to-postgres.js",
-    "db:smoke": "node scripts/smoke-postgres.js"
+    "db:smoke": "node scripts/smoke-postgres.js",
+    "admin:create": "node scripts/create-admin.js",
+    "test:auth": "node scripts/test-auth.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

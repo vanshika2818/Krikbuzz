@@ -26,6 +26,7 @@ erDiagram
   USER ||--o{ PREDICTION : submits
   USER ||--o{ CHAT_MESSAGE : writes
   USER ||--o{ PUSH_SUBSCRIPTION : owns
+  USER ||--o{ AUTH_SESSION : owns
   BALL ||--o| COMMENTARY : receives
 
   TEAM {
@@ -85,6 +86,13 @@ erDiagram
     string passwordHash
     string role
   }
+  AUTH_SESSION {
+    string id PK
+    string userId FK
+    datetime expiresAt
+    datetime revokedAt
+    datetime createdAt
+  }
   PREDICTION {
     string id PK
     string userId FK
@@ -128,7 +136,8 @@ The root `.env` file is local-only and is covered by `.gitignore`. Never paste c
 
 - `DATABASE_URL`: Neon pooled connection string for API runtime. Keep Neon’s TLS requirement (`sslmode=require`) and pooler parameter. The sample includes a small Prisma `connection_limit` for local development.
 - `DIRECT_URL`: Neon direct connection string for schema migrations and administrative CLI access. Prisma 6 reads this from `directUrl` in `prisma/schema.prisma`.
-- `JWT_SECRET`: private signing secret. Use a long random value outside local development.
+- `JWT_SECRET`: private signing secret of at least 32 bytes. Use a long random value outside local development.
+- `ADMIN_NAME`, `ADMIN_EMAIL`, `ADMIN_PASSWORD`: temporary local values used only by `npm run admin:create`; the command requires a new, unique email and a password of at least 16 characters.
 - `PORT`: API port, default `4000`.
 - `CORS_ORIGINS`: comma-separated browser origins allowed to call the API directly.
 - `VITE_API_URL`, `VITE_WS_URL`: optional direct browser API/WebSocket base URLs. Leave blank for the Vite proxy.
@@ -173,6 +182,7 @@ Each simulator tick takes a PostgreSQL transaction-scoped advisory lock for the 
 - Unique `(matchCycleId, inningsNumber)` prevents duplicate innings.
 - Unique `(userId, matchCycleId, inningsNumber, overNumber)` prevents duplicate predictions.
 - Foreign keys tie matches to teams, cycles to matches, innings to cycles/teams, deliveries to match/cycle/innings/players, and chat/predictions/subscriptions to users.
+- `AuthSession` rows belong to users and store a UUID session ID, expiry, creation time, and revocation time. They do not store bearer tokens or password material.
 - Replay queries use `(matchId, seq)` in ascending order. The HTTP endpoint pages with `limit` (up to 500); WebSocket catch-up reads ordered pages and buffers live events until replay completes.
 - Prediction settlement queries pending rows by cycle/innings/over and uses a conditional update from `PENDING` to `SETTLED`. This makes retrying settlement idempotent.
 

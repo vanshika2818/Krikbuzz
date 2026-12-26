@@ -7,10 +7,11 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import bcrypt from 'bcryptjs';
-import jwt from 'jsonwebtoken';
 import { prisma } from './db.js';
 import { ensureDemo } from './demo-seed.js';
 import { generateBall, getScore, serializeBall, predictionBucketFromIndex } from './match-service.js';
+import { AUTH_TOKEN_TTL_SECONDS, createAuthMiddleware, createAuthSession, requireRole, signAuthToken } from './auth.js';
+import { rateLimit } from './rate-limit.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -23,6 +24,9 @@ const instanceId = `${process.pid}-${randomUUID()}`;
 const allowedOrigins = new Set((process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
   .split(',').map((origin) => origin.trim()).filter(Boolean));
 const recentChat = new Map();
+const requireAuth = createAuthMiddleware(prisma, secret);
+const signupRateLimit = rateLimit({ limit: 5, windowMs: 15 * 60_000, message: 'Too many signup attempts. Try again later.' });
+const loginRateLimit = rateLimit({ limit: 10, windowMs: 15 * 60_000, message: 'Too many login attempts. Try again later.' });
 let simulatorTimer;
 let shuttingDown = false;
 
@@ -54,15 +58,6 @@ const send = (ws, type, payload) => {
 };
 const broadcast = (type, payload) => {
   for (const ws of wss.clients) if (ws.matchId === matchId) send(ws, type, payload);
-};
-const auth = (req, res, next) => {
-  try {
-    const token = (req.headers.authorization || '').replace(/^Bearer\s+/i, '');
-    req.user = jwt.verify(token, secret);
-    next();
-  } catch {
-    res.status(401).json({ error: 'Please sign in to continue.' });
-  }
 };
 const dbError = (error, res) => {
   if (error?.code === 'P2002') return res.status(409).json({ error: 'That record already exists.' });
@@ -126,32 +121,68 @@ app.get('/api/matches/:id/balls', async (req, res) => {
   } catch (error) { dbError(error, res); }
 });
 
-app.post('/api/auth/signup', async (req, res) => {
-  const name = String(req.body?.name || '').trim();
-  const email = String(req.body?.email || '').trim().toLowerCase();
+const validEmail = (email) => typeof email === 'string' && email.length <= 320 && /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email);
+const publicUser = (user) => ({ id: user.id, name: user.name, email: user.email, role: user.role.toLowerCase() });
+
+app.post('/api/auth/signup', signupRateLimit, async (req, res) => {
+  const name = typeof req.body?.name === 'string' ? req.body.name.trim() : '';
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
   const password = req.body?.password;
-  if (!name || !/^\S+@\S+\.\S+$/.test(email) || typeof password !== 'string' || password.length < 8) {
-    return res.status(400).json({ error: 'Enter a name, valid email, and password of at least 8 characters.' });
+  if (!name || name.length > 40 || !validEmail(email)) {
+    return res.status(400).json({ error: 'Enter a name of 1–40 characters and a valid email address.' });
+  }
+  if (typeof password !== 'string' || password.length < 12 || Buffer.byteLength(password, 'utf8') > 72) {
+    return res.status(400).json({ error: 'Password must be at least 12 characters and at most 72 UTF-8 bytes.' });
+  }
+
+  try {
+    const existing = await prisma.user.findUnique({ where: { email }, select: { id: true } });
+    if (existing) return res.status(409).json({ error: 'An account with that email already exists.' });
+  } catch (error) { return dbError(error, res); }
+
+  const sessionId = randomUUID();
+  const expiresAt = new Date(Date.now() + AUTH_TOKEN_TTL_SECONDS * 1000);
+  try {
+    const passwordHash = await bcrypt.hash(password, 12);
+    const user = await prisma.$transaction(async (tx) => {
+      const created = await tx.user.create({ data: { name, email, passwordHash, role: 'FAN' } });
+      await tx.authSession.create({ data: { id: sessionId, userId: created.id, expiresAt } });
+      return created;
+    });
+    res.status(201).json({ token: signAuthToken({ userId: user.id, sessionId, secret }), user: publicUser(user) });
+  } catch (error) {
+    if (error?.code === 'P2002') return res.status(409).json({ error: 'An account with that email already exists.' });
+    return dbError(error, res);
+  }
+});
+
+app.post('/api/auth/login', loginRateLimit, async (req, res) => {
+  const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
+  const password = req.body?.password;
+  if (!validEmail(email) || typeof password !== 'string' || !password || password.length > 1024) {
+    return res.status(400).json({ error: 'Enter a valid email address and password.' });
   }
   try {
-    const user = await prisma.user.create({ data: { name: name.slice(0, 40), email, passwordHash: await bcrypt.hash(password, 10), role: 'FAN' } });
-    const token = jwt.sign({ id: user.id, name: user.name, role: user.role.toLowerCase() }, secret, { expiresIn: '12h' });
-    res.status(201).json({ token, user: { name: user.name, role: user.role.toLowerCase() } });
-  } catch (error) { dbError(error, res); }
-});
-
-app.post('/api/auth/login', async (req, res) => {
-  const email = String(req.body?.email || '').trim().toLowerCase();
-  const password = req.body?.password;
-  try {
     const user = await prisma.user.findUnique({ where: { email } });
-    if (!user || typeof password !== 'string' || !await bcrypt.compare(password, user.passwordHash)) return res.status(401).json({ error: 'Email or password is incorrect.' });
-    const token = jwt.sign({ id: user.id, name: user.name, role: user.role.toLowerCase() }, secret, { expiresIn: '12h' });
-    res.json({ token, user: { name: user.name, role: user.role.toLowerCase() } });
+    if (!user || !await bcrypt.compare(password, user.passwordHash)) return res.status(401).json({ error: 'Email or password is incorrect.' });
+    const session = await createAuthSession(prisma, user.id, secret);
+    res.json({ token: session.token, user: publicUser(user) });
+  } catch (error) { return dbError(error, res); }
+});
+
+app.get('/api/auth/me', requireAuth, (req, res) => res.json({ user: req.user }));
+
+app.post('/api/auth/logout', requireAuth, async (req, res) => {
+  try {
+    await prisma.authSession.updateMany({
+      where: { id: req.authSessionId, userId: req.user.id, revokedAt: null },
+      data: { revokedAt: new Date() },
+    });
+    res.json({ ok: true });
   } catch (error) { dbError(error, res); }
 });
 
-app.post('/api/matches/:id/predictions', auth, async (req, res) => {
+app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
   const over = Number(req.body?.over);
   const pick = Number(req.body?.bucket);
   if (!Number.isInteger(over) || !Number.isInteger(pick) || pick < 0 || pick > 2) return res.status(400).json({ error: 'Choose a bucket for the next over.' });
@@ -191,7 +222,7 @@ app.get('/api/matches/:id/chat', async (req, res) => {
   } catch (error) { dbError(error, res); }
 });
 
-app.post('/api/matches/:id/chat', auth, async (req, res) => {
+app.post('/api/matches/:id/chat', requireAuth, async (req, res) => {
   const now = Date.now();
   const times = (recentChat.get(req.user.id) || []).filter((time) => now - time < 10_000);
   if (times.length >= 5) return res.status(429).json({ error: 'Slow down — up to 5 messages every 10 seconds.' });
@@ -210,7 +241,7 @@ app.post('/api/matches/:id/chat', auth, async (req, res) => {
   } catch (error) { dbError(error, res); }
 });
 
-app.post('/api/matches/:id/ask', auth, async (req, res) => {
+app.post('/api/matches/:id/ask', requireAuth, async (req, res) => {
   const question = String(req.body?.question || '').trim().toLowerCase();
   if (!question) return res.status(400).json({ error: 'Ask a question about this match.' });
   try {
@@ -241,10 +272,13 @@ app.post('/api/matches/:id/ask', auth, async (req, res) => {
   } catch (error) { dbError(error, res); }
 });
 
-app.post('/api/matches/:id/simulate', auth, async (req, res) => {
-  if (req.user.role !== 'admin') return res.status(403).json({ error: 'Admin access required.' });
+app.post('/api/matches/:id/simulate', requireAuth, requireRole('admin'), async (req, res) => {
   try {
-    const result = await generateBall(prisma, instanceId, req.params.id);
+    let result;
+    for (let attempt = 0; attempt < 20 && !result; attempt += 1) {
+      result = await generateBall(prisma, instanceId, req.params.id);
+      if (!result) await new Promise((resolve) => setTimeout(resolve, 200));
+    }
     if (!result) return res.status(409).json({ error: 'The simulator is currently owned by another server instance.' });
     broadcast('ball', { ball: result.ball });
     broadcast('score', { score: result.score });
@@ -307,7 +341,9 @@ if (existsSync(distDir)) {
 }
 
 async function main() {
-  if (!secret) throw new Error('JWT_SECRET is required. Configure it in the local environment before starting Krikbuzz.');
+  if (typeof secret !== 'string' || Buffer.byteLength(secret, 'utf8') < 32) {
+    throw new Error('JWT_SECRET must be configured with at least 32 bytes before starting Krikbuzz.');
+  }
   await prisma.$connect();
   await ensureDemo(prisma);
   server.listen(port, '127.0.0.1', () => {

@@ -45,3 +45,36 @@ Prisma currently emits a deprecation warning for the Prisma 6 `package.json#pris
 2. Add real AI commentary, moderation, grounded Q&A phrasing, and innings summaries through background jobs.
 3. Add the 50-client WebSocket load test and broader automated tests.
 4. Add PWA/offline scorecard, voice input, and wicket push notifications.
+
+## Phase 3: Secure authentication and authorization
+
+**Status: Implemented; database migration, isolated authentication tests, build, and local production startup verified.**
+
+### Completed
+
+- Preserved bcrypt compatibility with existing cost-10 password hashes and set cost 12 for new signup/admin hashes.
+- Added signup validation (normalized email, bounded name, 12-character password minimum and bcrypt byte limit), duplicate-email handling, safe user responses, and public-signup `FAN` enforcement.
+- Added 15-minute HS256 JWTs with issuer/audience/signature/expiry validation and a minimum 32-byte environment secret.
+- Added PostgreSQL-backed `AuthSession` records, `GET /api/auth/me`, `POST /api/auth/logout`, server-side revocation, and live database role reads for permission changes.
+- Added reusable authentication and role middleware, admin-only simulation, and per-IP signup/login rate limits.
+- Added `npm run admin:create`, which provisions only a new administrator from `ADMIN_*` environment variables.
+- Updated the existing auth modal with password visibility, signup password guidance, accessible error announcements, a restored profile, initials avatar, profile menu, and logout. Guest match viewing remains available.
+- Added `AUTHENTICATION.md` and an isolated-schema auth integration suite.
+
+### Verification performed
+
+- `npm run db:validate` passed.
+- `npm run db:generate` passed using Prisma 6.19.3.
+- `npm run test:auth` passed in a unique temporary PostgreSQL schema; the suite removed that schema afterward.
+- The suite passed signup/login, normalized email, duplicate signup, invalid fields/credentials, injected ADMIN role rejection, missing/tampered/expired token rejection, profile and response hash checks, bcrypt cost-10 compatibility, authenticated chat and prediction writes, public leaderboard/history, 401/403 admin boundaries, admin provisioning, current-role revocation, logout invalidation, signup/login 429 limits, WebSocket replay, and ball persistence.
+- `npm run db:migrate:deploy` applied only `20261226130000_auth_sessions`; no reset was run.
+- `npm run build` passed.
+- `npm start` launched the production app; health returned `{"status":"ok"}`, the demo match was readable, `/api/auth/me` without a token returned 401, and the frontend returned HTTP 200.
+- Browser inspection confirmed the dashboard remains available as a guest and the login/signup forms, password toggle, and signup password hint render.
+
+### Remaining authentication limitations
+
+- The rate limiter is per-process memory and must move to Redis before multi-instance deployment.
+- The bearer token remains in `localStorage` to preserve the current API contract; a successful XSS could read it.
+- Tokens last 15 minutes with no refresh flow. Users sign in again after expiry.
+- Password recovery, MFA, admin management UI, and scheduled expired-session cleanup are not implemented.
