@@ -8,11 +8,12 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { WebSocketServer } from 'ws';
 import bcrypt from 'bcryptjs';
-import { isTransientDatabaseError, logDatabaseFailure, prisma, retryTransientDatabase } from './db.js';
+import { databaseSchema, isTransientDatabaseError, logDatabaseFailure, prisma, retryTransientDatabase } from './db.js';
 import { ensureDemo } from './demo-seed.js';
-import { generateBall, getScore, serializeBall, predictionBucketFromIndex } from './cricket/match-service.js';
+import { generateBall, getScore, serializeBall } from './cricket/match-service.js';
 import { AUTH_TOKEN_TTL_SECONDS, createAuthMiddleware, createAuthSession, requireRole, signAuthToken } from './auth.js';
 import { rateLimit } from './rate-limit.js';
+import { displayPredictionBucket, nextEligibleOver, normalizePredictionBucket } from './predictions.js';
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -202,6 +203,9 @@ const publishCommittedResult = (result) => {
   if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.inningsNumber });
   if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
   if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+  if (result.overComplete || result.inningsComplete) {
+    void getLeaderboard(matchId).then((leaderboard) => broadcast('leaderboard', { entries: leaderboard })).catch((error) => logDatabaseFailure('leaderboard_broadcast_failed', error));
+  }
   scheduleScoreSnapshot();
   return ballBroadcastProfile;
 };
@@ -212,15 +216,23 @@ const dbError = (error, res) => {
   return res.status(isTransientDatabaseError(error) ? 503 : 500).json({ error: isTransientDatabaseError(error) ? 'The database is temporarily unavailable.' : 'The database request failed.' });
 };
 const getLeaderboard = async (id) => {
-  const grouped = await prisma.prediction.groupBy({
-    by: ['userId'], where: { matchCycle: { matchId: id }, settlementStatus: 'SETTLED' },
-    _sum: { awardedPoints: true },
-  });
-  const userIds = grouped.map((row) => row.userId);
-  const users = await prisma.user.findMany({ where: { id: { in: userIds } }, select: { id: true, name: true } });
-  const names = new Map(users.map((user) => [user.id, user.name]));
-  return grouped.map((row) => ({ name: names.get(row.userId) || 'Fan', points: row._sum.awardedPoints || 0 }))
-    .sort((a, b) => b.points - a.points || a.name.localeCompare(b.name)).slice(0, 10);
+  const schemaIdentifier = `"${databaseSchema.replaceAll('"', '""')}"`;
+  const rows = await prisma.$queryRawUnsafe(`
+    SELECT p."userId" AS "userId", u."name" AS name,
+      COALESCE(SUM(p."awardedPoints"), 0)::int AS points,
+      COUNT(*)::int AS settled,
+      COUNT(*) FILTER (WHERE p."awardedPoints" = 10)::int AS correct
+    FROM ${schemaIdentifier}."Prediction" p
+    JOIN ${schemaIdentifier}."MatchCycle" c ON c."id" = p."matchCycleId"
+    JOIN ${schemaIdentifier}."User" u ON u."id" = p."userId"
+    WHERE c."matchId" = $1 AND p."settlementStatus" = 'SETTLED'
+    GROUP BY p."userId", u."name"
+    ORDER BY points DESC, correct DESC, u."name" ASC`, id);
+  return rows.map((row, index) => ({
+    userId: row.userId, name: row.name, rank: index + 1, points: row.points,
+    settled: row.settled, correct: row.correct,
+    accuracy: row.settled ? Math.round((row.correct / row.settled) * 100) : 0,
+  }));
 };
 
 app.get('/api/health', (_req, res) => res.json({ status: 'ok' }));
@@ -358,32 +370,79 @@ app.post('/api/auth/logout', requireAuth, async (req, res) => {
 
 app.post('/api/matches/:id/predictions', requireAuth, async (req, res) => {
   const over = Number(req.body?.over);
-  const pick = Number(req.body?.bucket);
-  if (!Number.isInteger(over) || !Number.isInteger(pick) || pick < 0 || pick > 2) return res.status(400).json({ error: 'Choose a bucket for the next over.' });
+  const requestedInnings = req.body?.innings == null ? null : Number(req.body.innings);
+  const bucket = normalizePredictionBucket(req.body?.bucket);
+  if (!Number.isInteger(over) || over < 1 || over > 20 || (requestedInnings != null && (!Number.isInteger(requestedInnings) || requestedInnings < 1 || requestedInnings > 2)) || !bucket) {
+    return res.status(400).json({ error: 'Provide a valid innings, over, and run bucket (0-5, 6-10, or 11+).' });
+  }
   try {
-    const match = await prisma.match.findUnique({ where: { id: req.params.id } });
-    if (!match) return res.status(404).json({ error: 'Match not found.' });
-    const cycle = await prisma.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId: match.id, cycleNumber: match.currentCycle } } });
-    const innings = await prisma.innings.findUnique({ where: { matchCycleId_inningsNumber: { matchCycleId: cycle.id, inningsNumber: match.currentInnings } } });
-    const latest = await prisma.ball.findFirst({ where: { inningsId: innings.id }, orderBy: { seq: 'desc' }, select: { over: true } });
-    const expectedOver = latest ? latest.over + 2 : 1;
-    if (over !== expectedOver) return res.status(409).json({ error: 'Predictions are closed for that over.' });
-    const existingPrediction = await prisma.prediction.findUnique({
-      where: { userId_matchCycleId_inningsNumber_overNumber: { userId: req.user.id, matchCycleId: cycle.id, inningsNumber: innings.inningsNumber, overNumber: over } },
-      select: { id: true },
-    });
-    if (existingPrediction) return res.status(409).json({ error: 'You already predicted this over.' });
-    await prisma.prediction.create({ data: {
-      userId: req.user.id, matchCycleId: cycle.id, inningsNumber: innings.inningsNumber,
-      overNumber: over, bucket: predictionBucketFromIndex(pick),
-    } });
-    res.status(201).json({ ok: true, over, bucket: pick });
+    const prediction = await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtextextended(${`${databaseSchema}:krikbuzz-simulator:${req.params.id}`}, 0)) IS NULL AS acquired`;
+      const match = await tx.match.findUnique({ where: { id: req.params.id }, select: { currentCycle: true, currentInnings: true } });
+      if (!match) return { error: 'MATCH_NOT_FOUND' };
+      if (requestedInnings != null && requestedInnings !== match.currentInnings) return { error: 'CLOSED' };
+      const cycle = await tx.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId: req.params.id, cycleNumber: match.currentCycle } }, select: { id: true } });
+      if (!cycle) return { error: 'CLOSED' };
+      const innings = await tx.innings.findUnique({ where: { matchCycleId_inningsNumber: { matchCycleId: cycle.id, inningsNumber: match.currentInnings } } });
+      if (!innings || innings.status !== 'IN_PROGRESS' || innings.legalBalls >= 120 || innings.wickets >= 10 || (innings.target != null && innings.runs >= innings.target)) return { error: 'CLOSED' };
+      const overIndex = Math.floor(innings.legalBalls / 6);
+      const currentOverStarted = Boolean(await tx.ball.findFirst({ where: { inningsId: innings.id, over: overIndex }, select: { id: true } }));
+      const expectedOver = nextEligibleOver(innings.legalBalls, currentOverStarted);
+      if (over !== expectedOver) return { error: 'CLOSED' };
+      const existingPrediction = await tx.prediction.findUnique({
+        where: { userId_matchCycleId_inningsNumber_overNumber: { userId: req.user.id, matchCycleId: cycle.id, inningsNumber: innings.inningsNumber, overNumber: over } },
+        select: { id: true },
+      });
+      if (existingPrediction) return { error: 'DUPLICATE' };
+      const created = await tx.prediction.create({ data: {
+        userId: req.user.id, matchCycleId: cycle.id, inningsNumber: innings.inningsNumber,
+        overNumber: over, bucket,
+      } });
+      return { prediction: created, cycleNumber: match.currentCycle };
+    }, { maxWait: 10_000, timeout: 30_000 });
+    if (prediction?.error === 'MATCH_NOT_FOUND') return res.status(404).json({ error: 'Match not found.' });
+    if (prediction?.error === 'DUPLICATE') return res.status(409).json({ error: 'You already predicted this over.' });
+    if (prediction?.error) return res.status(409).json({ error: 'Predictions are closed for that over.' });
+    const createdPrediction = prediction.prediction;
+    const entries = await getLeaderboard(req.params.id);
+    broadcast('leaderboard', { entries: entries.slice(0, 10) });
+    res.status(201).json({ ok: true, cycle: prediction.cycleNumber, innings: createdPrediction.inningsNumber, over: createdPrediction.overNumber, bucket: displayPredictionBucket(createdPrediction.bucket), settlementStatus: createdPrediction.settlementStatus });
   } catch (error) { dbError(error, res); }
 });
 
 app.get('/api/matches/:id/leaderboard', async (req, res) => {
-  try { res.json(await getLeaderboard(req.params.id)); }
+  try { res.json((await getLeaderboard(req.params.id)).slice(0, 10)); }
   catch (error) { dbError(error, res); }
+});
+
+app.get('/api/matches/:id/predictions', requireAuth, async (req, res) => {
+  try {
+    const match = await prisma.match.findUnique({ where: { id: req.params.id }, select: { currentCycle: true, currentInnings: true } });
+    if (!match) return res.status(404).json({ error: 'Match not found.' });
+    const cycle = await prisma.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId: req.params.id, cycleNumber: match.currentCycle } }, select: { id: true } });
+    const innings = cycle ? await prisma.innings.findUnique({ where: { matchCycleId_inningsNumber: { matchCycleId: cycle.id, inningsNumber: match.currentInnings } } }) : null;
+    if (!innings) return res.status(503).json({ error: 'Prediction state is initializing.' });
+    const overIndex = Math.floor(innings.legalBalls / 6);
+    const currentOverStarted = Boolean(await prisma.ball.findFirst({ where: { inningsId: innings.id, over: overIndex }, select: { id: true } }));
+    const complete = innings.status !== 'IN_PROGRESS' || innings.legalBalls >= 120 || innings.wickets >= 10 || (innings.target != null && innings.runs >= innings.target);
+    const nextOver = complete ? null : nextEligibleOver(innings.legalBalls, currentOverStarted);
+    const activeOver = overIndex + 1;
+    const [history, rows] = await Promise.all([
+      prisma.prediction.findMany({ where: { userId: req.user.id, matchCycle: { matchId: req.params.id } }, orderBy: [{ createdAt: 'desc' }], take: 50, include: { matchCycle: { select: { cycleNumber: true } } } }),
+      getLeaderboard(req.params.id),
+    ]);
+    const currentPrediction = nextOver == null ? null : history.find((item) => item.matchCycleId === cycle.id && item.inningsNumber === match.currentInnings && item.overNumber === nextOver) || null;
+    const activePrediction = currentOverStarted ? history.find((item) => item.matchCycleId === cycle.id && item.inningsNumber === match.currentInnings && item.overNumber === activeOver) || null : null;
+    const personalRank = rows.find((row) => row.userId === req.user.id);
+    res.json({
+      nextEligible: nextOver == null ? null : { innings: match.currentInnings, over: nextOver },
+      lockedOver: currentOverStarted ? { innings: match.currentInnings, over: activeOver } : null,
+      currentPrediction: currentPrediction ? { ...currentPrediction, bucket: displayPredictionBucket(currentPrediction.bucket) } : null,
+      activePrediction: activePrediction ? { ...activePrediction, bucket: displayPredictionBucket(activePrediction.bucket) } : null,
+      history: history.map((item) => ({ ...item, bucket: displayPredictionBucket(item.bucket), cycle: item.matchCycle.cycleNumber, matchCycle: undefined })),
+      personal: personalRank ? { rank: personalRank.rank, points: personalRank.points, accuracy: personalRank.accuracy, settled: personalRank.settled, correct: personalRank.correct } : { rank: null, points: 0, accuracy: 0, settled: 0, correct: 0 },
+    });
+  } catch (error) { dbError(error, res); }
 });
 
 app.get('/api/matches/:id/chat', async (req, res) => {
@@ -582,7 +641,7 @@ async function main() {
   }
   server.listen(port, '127.0.0.1', () => {
     console.log(`Krikbuzz PostgreSQL API and WebSocket listening on http://127.0.0.1:${port}`);
-    void runSimulatorTick();
+    if (process.env.SIMULATOR_ENABLED !== 'false') void runSimulatorTick();
   });
 }
 

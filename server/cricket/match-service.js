@@ -190,12 +190,15 @@ export async function generateBall(prisma, instanceId, matchId = 'demo', onSkip 
     const bowlerAbility = bowlerProfile?.role === 'Bowler' ? 1.08 : bowlerProfile?.role === 'All-rounder' ? 1.02 : .96;
     const rng = seededRandom(match.currentSequence + 1); const outcome = generateOutcome({ legalBalls: state.legalBalls, target: state.target, score: state.score, wickets: state.wickets, freeHit: state.freeHit, batterAbility, batterAggression, bowlerAbility, random: rng });
     const applied = applyDelivery(state, { ...outcome, bowlerId: state.currentBowlerId }); state = applied.state;
+    const inningsComplete = state.complete;
     const nextSequence = match.currentSequence + 1;
     const batter = playersFor(innings.battingTeamId).find((p) => p.id === applied.delivery.batterId);
     const bowler = playersFor(innings.bowlingTeamId).find((p) => p.id === applied.delivery.bowlerId);
     const allPlayers = new Map([...playersFor('india'), ...playersFor('australia')].map((p) => [p.id, p]));
     const dismissed = applied.delivery.dismissedPlayerId ? allPlayers.get(applied.delivery.dismissedPlayerId) : null;
     const totalRuns = applied.delivery.totalRuns;
+    const shouldSettleOver = applied.overComplete || inningsComplete;
+    const settledRuns = applied.overComplete ? state.previousOverRuns : state.currentOverRuns;
     const data = { matchId, matchCycleId: cycle.id, inningsId: innings.id, seq: nextSequence, over: applied.delivery.over, ballNumber: applied.delivery.ballNumber,
       batterId: applied.delivery.batterId, nonStrikerId: applied.delivery.nonStrikerId, bowlerId: applied.delivery.bowlerId, batterRuns: applied.delivery.batRuns,
       extras: totalRuns - applied.delivery.batRuns, totalRuns, wideRuns: applied.delivery.wideRuns, noBallRuns: applied.delivery.noBallRuns,
@@ -239,9 +242,13 @@ export async function generateBall(prisma, instanceId, matchId = 'demo', onSkip 
       ), settled_predictions AS (
         UPDATE ${schemaIdentifier}."Prediction"
         SET "actualRuns" = $32, "settlementStatus" = 'SETTLED',
-            "awardedPoints" = CASE WHEN "bucket" = 'RUNS_0_5' AND $32 <= 5 THEN 10
+            "awardedPoints" = CASE
+              WHEN "bucket" = 'RUNS_0_5' AND $32 <= 5 THEN 10
+              WHEN "bucket" = 'RUNS_0_5' AND $32 BETWEEN 6 AND 10 THEN 3
               WHEN "bucket" = 'RUNS_6_10' AND $32 BETWEEN 6 AND 10 THEN 10
-              WHEN "bucket" = 'RUNS_11_PLUS' AND $32 >= 11 THEN 10 ELSE 0 END
+              WHEN "bucket" = 'RUNS_6_10' AND ($32 <= 5 OR $32 >= 11) THEN 3
+              WHEN "bucket" = 'RUNS_11_PLUS' AND $32 >= 11 THEN 10
+              WHEN "bucket" = 'RUNS_11_PLUS' AND $32 BETWEEN 6 AND 10 THEN 3 ELSE 0 END
         FROM state_started
         WHERE $31::boolean AND "matchCycleId" = $33 AND "inningsNumber" = $34
           AND "overNumber" = $35 AND "settlementStatus" = 'PENDING'
@@ -284,7 +291,7 @@ export async function generateBall(prisma, instanceId, matchId = 'demo', onSkip 
     data.noBallRuns, data.byeRuns, data.legByeRuns, data.completedRuns, data.dismissedPlayerId,
     data.freeHitBefore, data.freeHitAfter, data.totalRuns, data.deliveryType, data.isLegal,
     data.isWicket, data.wicketType, JSON.stringify(data.scoreAfterBall), data.wicketsAfterBall,
-    commentaryId, innings.id, text, applied.overComplete, state.previousOverRuns, cycle.id, innings.inningsNumber,
+    commentaryId, innings.id, text, shouldSettleOver, settledRuns, cycle.id, innings.inningsNumber,
     applied.delivery.over + 1, state.score, state.wickets, state.legalBalls, state.complete ? 'COMPLETED' : 'IN_PROGRESS',
     JSON.stringify(state), innings.id, nextSequence, instanceId, new Date(Date.now() + 5_000), matchId,
     startsSecondInnings, secondInningsId, cycle.id, secondInningsTeamId, secondInningsBowlingTeamId, secondInningsTarget, JSON.stringify(secondInningsState));

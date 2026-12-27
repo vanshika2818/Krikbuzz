@@ -29,7 +29,8 @@
     "test:db-outage": "node scripts/test-db-outage.js",
     "test:ws-load": "node scripts/test-ws-load.js",
     "test:ws-replay": "node scripts/test-ws-replay.js",
-    "test:cadence": "node scripts/test-cadence.js"
+    "test:cadence": "node scripts/test-cadence.js",
+    "test:predictions": "node scripts/test-predictions.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

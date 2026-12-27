@@ -164,3 +164,13 @@ Retry `npm run db:smoke` and `npm run verify:live-feed` after DNS resolves. If `
 - `npm run verify:live-feed` passed 30 deliveries with interval average 1.519 seconds and max 2.472 seconds (the first zero interval includes replay/start handling). `npm run test:db-reliability` and `npm run test:db-outage` passed. `npm run db:smoke` passed the auth/persistence suite and removed its temporary schema.
 - `npm run db:validate`, `npm run db:generate`, `npm run build`, `npm run test:cricket` (38 deterministic cases and 1,000 seeded matches), and `npm run test:auth` passed. The auth test removed its temporary schema. The replay retry also passed after the first server-readiness timeout.
 - No Prisma schema or migration change was required. No remote, staging, commit, or push operations were performed.
+
+## Phase 6: Predictions and live leaderboard
+
+**Status: Implementation complete; production build passed. Prediction integration suite is blocked by intermittent Neon availability and did not complete all assertions.**
+
+- Added bucket label validation and scoring (10 points for a match, 3 for an adjacent bucket, otherwise 0), authenticated prediction history and next-over state, top-ten leaderboard statistics, personal rank/accuracy, and leaderboard WebSocket events.
+- Prediction submissions now share the simulator’s schema-scoped PostgreSQL advisory lock and retain the database uniqueness constraint for one prediction per user, cycle, innings, and over. Delivery settlement is conditional on pending status, includes extras, and settles an incomplete over when the innings ends.
+- Added isolated `npm run test:predictions` coverage for scoring, duplicate requests, first-delivery locking, settlement, history, leaderboard, and cycle isolation. The test server can pause its simulator through `SIMULATOR_ENABLED=false`; the normal default remains enabled.
+- Verification: `npm run build` passed. `npm run test:predictions` reached and passed scoring, authenticated submission, duplicate protection, WebSocket leaderboard, first-extra locking, and extras-inclusive settlement checks in one run, then exposed and led to a schema-aware leaderboard fix. Later complete runs could not be obtained: Neon setup intermittently returned P1001 or the isolated server readiness timed out. No passing full-suite result is claimed.
+- No database migration was needed. Re-run `npm run test:predictions` once Neon is consistently reachable.
