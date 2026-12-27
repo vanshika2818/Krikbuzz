@@ -28,6 +28,7 @@ test('extras reconcile to delivery total', () => { const s=ball(fresh(),{type:'W
 test('batting strike rate uses balls faced', () => assert.equal(strikeRate(15,10),150));
 test('bowling economy formula', () => assert.equal(economy(12,6),12));
 test('six legal dot balls form a maiden', () => { const rows=Array.from({length:6},(_,i)=>({bowlerId:'o0',over:0,isLegal:true,totalRuns:0})); assert.equal(maidenOvers(rows).length,1); });
+test('incremental bowling state records maiden overs', () => { let s=startNextOver(fresh(),'o0'); for(let i=0;i<6;i++) s=ball(s,{batRuns:0,bowlerId:'o0'}).state; assert.equal(s.bowlers.o0.maidens,1); assert.equal(s.bowlers.o0.currentOverRuns,0); });
 test('current run rate formula', () => assert.equal(runRate(20,12),10));
 test('required run rate formula', () => assert.equal(requiredRunRate(30,12),15));
 test('overs use cricket notation', () => assert.equal(formatOvers(99),'16.3'));

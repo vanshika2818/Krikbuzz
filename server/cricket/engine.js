@@ -13,7 +13,7 @@ export function createInningsState({ battingOrder, bowlingOrder, target = null, 
     score: 0, wickets: 0, legalBalls: 0, sequence, freeHit: false,
     extras: { wides: 0, noBalls: 0, byes: 0, legByes: 0 },
     batters: Object.fromEntries(battingOrder.map((id) => [id, { id, runs: 0, balls: 0, fours: 0, sixes: 0, dismissed: false, dismissal: null }])),
-    bowlers: Object.fromEntries(bowlingOrder.map((id) => [id, { id, legalBalls: 0, runsConceded: 0, wickets: 0, wides: 0, noBalls: 0, dots: 0, overRuns: 0 }])),
+    bowlers: Object.fromEntries(bowlingOrder.map((id) => [id, { id, legalBalls: 0, runsConceded: 0, wickets: 0, wides: 0, noBalls: 0, dots: 0, overRuns: 0, currentOverRuns: 0, maidens: 0 }])),
     partnerships: [], currentPartnership: { batterIds: [battingOrder[0], battingOrder[1]], runs: 0, balls: 0 }, fallOfWickets: [], lastBalls: [], currentOver: [], previousOver: [], previousOverRuns: 0, currentOverRuns: 0, complete: false };
 }
 
@@ -52,7 +52,7 @@ export function applyDelivery(state, event) {
   if (batRuns === 6) batter.sixes += 1;
   if (isLegal) bowler.legalBalls += 1;
   const conceded = totalRuns - byeRuns - legByeRuns;
-  bowler.runsConceded += conceded; bowler.overRuns += conceded;
+  bowler.runsConceded += conceded; bowler.overRuns += conceded; bowler.currentOverRuns = (bowler.currentOverRuns || 0) + conceded;
   if (isWide) { bowler.wides += wideRuns; next.extras.wides += wideRuns; }
   if (isNoBall) { bowler.noBalls += noBallRuns; next.extras.noBalls += noBallRuns; }
   next.extras.byes += byeRuns; next.extras.legByes += legByeRuns;
@@ -78,6 +78,8 @@ export function applyDelivery(state, event) {
   }
   const overComplete = isLegal && legalBallNumber > 0 && legalBallNumber % 6 === 0;
   if (overComplete) {
+    if ((bowler.currentOverRuns || 0) === 0) bowler.maidens = (bowler.maidens || 0) + 1;
+    bowler.currentOverRuns = 0;
     [next.strikerId, next.nonStrikerId] = [next.nonStrikerId, next.strikerId];
     next.previousOverRuns = next.currentOverRuns; next.currentOverRuns = 0; next.previousOver = next.currentOver; next.currentOver = [];
     next.previousBowlerId = bowlerId;

@@ -52,6 +52,7 @@ npm run db:smoke          # Run the isolated PostgreSQL API/WebSocket smoke and 
 npm run test:auth         # Full auth/RBAC/WebSocket suite in a temporary isolated PostgreSQL schema
 npm run test:ws-load      # 50-client / 30-delivery WebSocket SLA test in a temporary schema
 npm run test:ws-replay    # WebSocket replay/restart/protocol integration test in a temporary schema
+npm run test:cadence      # 100 committed deliveries; strict <=3s committed and live receipt intervals
 npm run verify:live-feed  # Observe 30 persisted deliveries and print actual simulator intervals
 npm run admin:create      # Provision one new ADMIN account from ADMIN_* environment variables
 npm run build             # Build the frontend

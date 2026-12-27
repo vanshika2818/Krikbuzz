@@ -28,7 +28,8 @@
     "verify:live-feed": "node scripts/verify-live-feed.js",
     "test:db-outage": "node scripts/test-db-outage.js",
     "test:ws-load": "node scripts/test-ws-load.js",
-    "test:ws-replay": "node scripts/test-ws-replay.js"
+    "test:ws-replay": "node scripts/test-ws-replay.js",
+    "test:cadence": "node scripts/test-cadence.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

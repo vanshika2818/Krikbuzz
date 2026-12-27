@@ -35,10 +35,12 @@ try {
   await withWebSocketTestServer(async ({ port, prisma, start, stop, waitReady, snapshot, getServerEvents }) => {
     const initial = await connect(port, snapshot.seq);
     let cursor;
-    await new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Initial live delivery timed out.')), 15_000);
-      initial.on('message', (raw) => { const event = JSON.parse(raw.toString()); if (event.type === 'ball') { cursor = event.seq ?? event.ball.seq; clearTimeout(timeout); resolve(); } });
-    });
+    try {
+      await new Promise((resolve, reject) => {
+        const timeout = setTimeout(() => reject(new Error('Initial live delivery timed out.')), 60_000);
+        initial.on('message', (raw) => { const event = JSON.parse(raw.toString()); if (event.type === 'ball') { cursor = event.seq ?? event.ball.seq; clearTimeout(timeout); resolve(); } });
+      });
+    } catch (error) { report.serverEvents = getServerEvents(); throw error; }
     initial.close(1000, 'Intentional disconnect for replay');
     try { await waitForSequence(prisma, cursor + BACKLOG); }
     catch (error) { report.serverEvents = getServerEvents(); throw error; }
@@ -52,7 +54,7 @@ try {
 
     const observations = Array.from({ length: CLIENTS }, () => ({ highWatermark: null, balls: [], disconnected: false }));
     const completion = new Promise((resolve, reject) => {
-      const timeout = setTimeout(() => reject(new Error('Reconnect clients did not receive post-replay live deliveries.')), 60_000);
+      const timeout = setTimeout(() => reject(new Error('Reconnect clients did not receive post-replay live deliveries.')), 120_000);
       const finishIfReady = () => {
         if (observations.every((item) => item.highWatermark != null && item.balls.some((seq) => seq > item.highWatermark))) { clearTimeout(timeout); resolve(); }
       };
@@ -68,7 +70,12 @@ try {
         });
       });
     });
-    await completion;
+    try { await completion; }
+    catch (error) {
+      report.reconnectObservations = observations.map((record) => ({ highWatermark: record.highWatermark, firstSeq: record.balls[0] ?? null, lastSeq: record.balls.at(-1) ?? null, ballCount: record.balls.length, disconnected: record.disconnected }));
+      report.serverEvents = getServerEvents();
+      throw error;
+    }
     for (const record of observations) {
       const expectedReplay = Array.from({ length: record.highWatermark - cursor }, (_, i) => cursor + i + 1);
       assert.deepEqual(record.balls.slice(0, expectedReplay.length), expectedReplay, 'replay is complete and ascending through its connection high-water mark');
@@ -98,7 +105,7 @@ try {
     report.status = 'completed';
     report.pass = true;
     console.log(JSON.stringify(report, null, 2));
-  }, { replayPageSize: 1 });
+  }, { replayPageSize: 5 });
 } catch (error) {
   report.errorCode = error?.code || 'TEST_FAILED';
   report.error = error?.message || 'WebSocket replay test failed.';

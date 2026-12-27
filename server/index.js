@@ -2,6 +2,7 @@ import 'dotenv/config';
 import express from 'express';
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
+import { monitorEventLoopDelay, performance } from 'node:perf_hooks';
 import { existsSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -30,6 +31,10 @@ const MAX_REPLAY_PAGE_CACHE = 100;
 const requestedReplayPageSize = Number(process.env.WS_REPLAY_PAGE_SIZE);
 const REPLAY_PAGE_SIZE = Number.isSafeInteger(requestedReplayPageSize) && requestedReplayPageSize > 0 ? Math.min(500, requestedReplayPageSize) : 500;
 const HEARTBEAT_INTERVAL_MS = 30_000;
+const requestedSimulationInterval = Number(process.env.SIMULATION_INTERVAL_MS);
+const SIMULATION_INTERVAL_MS = Number.isSafeInteger(requestedSimulationInterval) && requestedSimulationInterval >= 500 && requestedSimulationInterval <= 30_000 ? requestedSimulationInterval : 1_500;
+const eventLoopDelayHistogram = monitorEventLoopDelay({ resolution: 20 });
+eventLoopDelayHistogram.enable();
 const port = Number(process.env.PORT || 4000);
 const secret = process.env.JWT_SECRET;
 const matchId = 'demo';
@@ -43,6 +48,7 @@ const requireAuth = createAuthMiddleware(prisma, secret);
 const signupRateLimit = rateLimit({ limit: 5, windowMs: 15 * 60_000, message: 'Too many signup attempts. Try again later.' });
 const loginRateLimit = rateLimit({ limit: 10, windowMs: 15 * 60_000, message: 'Too many login attempts. Try again later.' });
 let simulatorTimer;
+let nextSimulatorDeadline = null;
 let shuttingDown = false;
 let demoReady = false;
 let demoBootstrapPromise;
@@ -110,13 +116,18 @@ const send = (ws, type, payload) => {
   sendFrame(ws, frame.text, frame.seq);
 };
 const broadcast = (type, payload) => {
+  const serializationStartedAt = performance.now();
   const frame = makeFrame(type, payload);
+  const serializationMs = performance.now() - serializationStartedAt;
+  const broadcastStartedAt = performance.now();
+  let recipients = 0;
   if (type === 'ball' && Number.isSafeInteger(frame.seq)) {
     recentBallPayloads.set(frame.seq, { ball: payload.ball, generatedAt: frame.serverGeneratedAt, committedAt: frame.serverCommittedAt });
     while (recentBallPayloads.size > MAX_CACHED_BALLS) recentBallPayloads.delete(recentBallPayloads.keys().next().value);
   }
   for (const ws of rooms.get(matchId) || []) {
     if (ws.readyState !== ws.OPEN) continue;
+    recipients += 1;
     if (ws.catchingUp) {
       const bytes = Buffer.byteLength(frame.text);
       if (ws.catchupBuffer.length >= MAX_CATCHUP_EVENTS || ws.catchupBufferBytes + bytes > MAX_CATCHUP_BYTES) { closeSlowClient(ws); continue; }
@@ -126,6 +137,7 @@ const broadcast = (type, payload) => {
     }
     sendFrame(ws, frame.text, frame.seq);
   }
+  return { serializationMs, broadcastMs: performance.now() - broadcastStartedAt, recipients };
 };
 const replayPage = async (cursor, highWatermark) => {
   const key = `${cursor}:${highWatermark}`;
@@ -182,14 +194,16 @@ const ensureDemoReady = () => {
   return demoBootstrapPromise;
 };
 const publishCommittedResult = (result) => {
+  let ballBroadcastProfile = null;
   if (Number.isSafeInteger(result.seq)) latestCommittedSeq = Math.max(latestCommittedSeq, result.seq);
-  if (result.ball) broadcast('ball', { ball: result.ball, serverGeneratedAt: result.generatedAt, serverCommittedAt: result.committedAt });
+  if (result.ball) ballBroadcastProfile = broadcast('ball', { ball: result.ball, serverGeneratedAt: result.generatedAt, serverCommittedAt: result.committedAt });
   if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
   if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.overRuns });
   if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.inningsNumber });
   if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
   if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
   scheduleScoreSnapshot();
+  return ballBroadcastProfile;
 };
 const dbError = (error, res) => {
   if (error?.code === 'P2002') return res.status(409).json({ error: 'That record already exists.' });
@@ -573,11 +587,18 @@ async function main() {
 }
 
 async function runSimulatorTick() {
-  const tickStartedAt = Date.now();
+  const scheduledDeadline = nextSimulatorDeadline ?? performance.now();
+  nextSimulatorDeadline = null;
+  const tickStartedAt = performance.now();
+  const scheduleDelayMs = Math.max(0, tickStartedAt - scheduledDeadline);
+  eventLoopDelayHistogram.reset();
+  let databaseProfile = null;
+  let lifecycleTransitionTick = false;
   try {
     await ensureDemoReady();
     let skipReason = 'UNKNOWN';
-    const result = await generateBall(prisma, instanceId, matchId, (reason) => { skipReason = reason; });
+    const result = await generateBall(prisma, instanceId, matchId, (reason) => { skipReason = reason; }, (profile) => { databaseProfile = profile; });
+    lifecycleTransitionTick = Boolean(result?.inningsComplete || result?.lifecycle);
     if (!result) {
       if (skipReason !== lastSimulatorSkipReason || Date.now() - lastSimulatorSkipLog > 10_000) {
         console.warn(JSON.stringify({ level: 'warn', event: 'simulator_tick_skipped', reason: skipReason }));
@@ -586,8 +607,16 @@ async function runSimulatorTick() {
       return;
     }
     if (shuttingDown) return;
-    if (Date.now() - tickStartedAt > 1_000) console.warn(JSON.stringify({ level: 'warn', event: 'simulator_tick_slow', durationMs: Date.now() - tickStartedAt }));
-    publishCommittedResult(result);
+    const simulatorProcessingMs = performance.now() - tickStartedAt;
+    const broadcastProfile = publishCommittedResult(result);
+    const loopMeanMs = eventLoopDelayHistogram.mean / 1e6;
+    const loopMaxMs = eventLoopDelayHistogram.max / 1e6;
+    console.info(JSON.stringify({ level: 'info', event: 'simulator_tick_profile', seq: result.seq, intervalMs: SIMULATION_INTERVAL_MS,
+      scheduleDelayMs: Number(scheduleDelayMs.toFixed(2)), simulatorProcessingMs: Number(simulatorProcessingMs.toFixed(2)),
+      ...(databaseProfile || {}), serializationMs: Number((broadcastProfile?.serializationMs || 0).toFixed(3)),
+      broadcastMs: Number((broadcastProfile?.broadcastMs || 0).toFixed(3)), broadcastRecipients: broadcastProfile?.recipients || 0,
+      eventLoopDelayMeanMs: Number((Number.isFinite(loopMeanMs) ? loopMeanMs : 0).toFixed(3)),
+      eventLoopDelayMaxMs: Number((Number.isFinite(loopMaxMs) ? loopMaxMs : 0).toFixed(3)) }));
     simulatorFailures = 0;
   } catch (error) {
     simulatorFailures += 1;
@@ -595,7 +624,9 @@ async function runSimulatorTick() {
   } finally {
     if (!shuttingDown) {
       const exponential = Math.min(30_000, 2_500 * (2 ** Math.min(simulatorFailures, 4)));
-      const delay = simulatorFailures ? Math.round(exponential * (0.8 + Math.random() * 0.4)) : Math.max(0, 2_500 - (Date.now() - tickStartedAt));
+      const completedAt = performance.now();
+      const delay = simulatorFailures ? Math.round(exponential * (0.8 + Math.random() * 0.4)) : lifecycleTransitionTick ? 0 : Math.max(0, scheduledDeadline + SIMULATION_INTERVAL_MS - completedAt);
+      nextSimulatorDeadline = completedAt + delay;
       simulatorTimer = setTimeout(runSimulatorTick, delay);
     }
   }
@@ -606,6 +637,7 @@ async function shutdown() {
   shuttingDown = true;
   clearTimeout(simulatorTimer);
   clearInterval(heartbeatTimer);
+  eventLoopDelayHistogram.disable();
   for (const ws of wss.clients) ws.close(1001, 'Server shutting down');
   server.close(async () => {
     await prisma.match.updateMany({

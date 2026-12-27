@@ -36,7 +36,9 @@ export function isTransientDatabaseError(error) {
     error?.name === 'PrismaClientInitializationError';
 }
 export function logDatabaseFailure(event, error) {
-  console.error(JSON.stringify({ level: 'error', event, code: databaseErrorCode(error), retryable: isTransientDatabaseError(error) }));
+  const typeErrorDiagnostic = error?.name === 'TypeError' ? String(error.message || 'Type error').slice(0, 160) : undefined;
+  const stackLine = error?.name === 'TypeError' ? String(error.stack || '').split('\n').find((line) => line.trim().startsWith('at '))?.trim() : undefined;
+  console.error(JSON.stringify({ level: 'error', event, code: databaseErrorCode(error), errorClass: typeof error?.name === 'string' ? error.name : 'Error', ...(typeErrorDiagnostic ? { diagnostic: typeErrorDiagnostic } : {}), ...(stackLine ? { source: stackLine.slice(0, 240) } : {}), retryable: isTransientDatabaseError(error) }));
 }
 export async function retryTransientDatabase(operation, { attempts = 3, baseDelayMs = 250, maxDelayMs = 2_000, random = Math.random, sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)) } = {}) {
   for (let attempt = 0; ; attempt += 1) {

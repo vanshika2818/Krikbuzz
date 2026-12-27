@@ -6,31 +6,73 @@ The requested acceptance target is 50 concurrent standard WebSocket clients, 30 
 
 ## Current measurements
 
+### Before and after
+
+| Measure | Previous baseline | Phase 5.1 result |
+| --- | ---: | ---: |
+| Maximum delivery interval | 4.853 s (`verify:live-feed`; 3.959 s in the old 50-client run) | 2.279 s in the strict 100-delivery run |
+| WebSocket send-to-receipt p95 / max | 14 ms / 23 ms | 7 ms / 9 ms under 50-client load |
+| 50-client receipts | 1,500 / 1,500 | 1,500 / 1,500 |
+
+The current `npm run verify:live-feed` run also passed 30 deliveries. Its interval summary reported min 0.000 s, average 1.519 s, and max 2.472 s; the initial zero includes replay/start handling.
+
+### Bottleneck and region analysis
+
+In the strict run, engine/player computation averaged 0.48 ms and event-loop delay peaked at 28.11 ms. Lock acquisition measured inside PostgreSQL averaged 0.01 ms. By contrast, the app-to-database lock/state query round trip averaged 362.20 ms, the write/persistence round trip averaged 421.37 ms, and transaction commit averaged 735.24 ms. PostgreSQL round trips and commit acknowledgement dominate this sample; Node computation, lock contention, serialization, broadcast, and event-loop work do not explain its delivery time. Under the separate 50-client load, commit reached 4.567 seconds and total transaction time reached 6.544 seconds.
+
+The configured hosted database host is Neon US East (`us-east-2`). The backend's physical deployment region is not exposed by this local run, so these measurements cannot prove that geographic distance is the cause. They do show substantial client-observed database latency. Deploy the backend in the same Neon region, use the pooled runtime endpoint, and repeat both strict cadence and 50-client tests from that deployment. This is a recommendation only; no infrastructure or database was migrated.
+
+### Strict 100-delivery cadence
+
+The latest `npm run test:cadence` completed against an isolated PostgreSQL schema with 100 consecutive live deliveries and 100 matched simulator profiles:
+
+| Measurement | Result |
+| --- | ---: |
+| Committed intervals (99) | average 1,584.90 ms, p95 2,057 ms, max 2,279 ms |
+| Client receipt intervals (99) | average 1,584.87 ms, p95 2,057.18 ms, max 2,278.66 ms |
+| Generation intervals (99) | average 1,584.23 ms, p95 2,022 ms, max 2,277 ms |
+| Intervals over 3,000 ms | 0 committed, 0 client receipt, 0 generation |
+| Database transactions (100) | average 1,519.41 ms, p95 2,013 ms, max 2,274.72 ms |
+| Lock/state query round trip | average 362.20 ms, p95 421.40 ms, max 786.16 ms |
+| Write/persistence round trip | average 421.37 ms, p95 570.12 ms, max 927.92 ms |
+| Transaction commit average | 735.24 ms |
+| Engine/player calculation average | 0.48 ms |
+| Event loop delay | average 21.40 ms, max 28.11 ms |
+| Prediction settlement / innings transition | passed / passed |
+
+An earlier run on the same code before the first-to-second innings transition was folded into the final delivery transaction had one boundary interval at 3.598 seconds. After the change, the strict rerun passed. The ordinary delivery transaction persists the ball, commentary, prediction settlement, scoreboard, sequence, and first-to-second innings transition atomically where applicable. Maiden and current-over bowler counters are incremental, removing the full current-innings delivery scan from normal score snapshots. Legacy simulator states use one grouped historical aggregate to initialize missing counters.
+
+### 50-client WebSocket load
+
 The latest `npm run test:ws-load` completed against an isolated PostgreSQL schema:
 
 | Measurement | Result |
 | --- | ---: |
 | Connected clients | 50 / 50 |
-| Consecutive deliveries | 30 (sequences 5–34) |
+| Consecutive deliveries | 30 (sequences 1–30) |
 | Expected / actual receipts | 1,500 / 1,500 |
 | Missing / duplicate / out of order | 0 / 0 / 0 |
 | Disconnected clients | 0 |
-| Server-send-to-receipt latency | p50 4 ms, p95 14 ms, p99 20 ms, max 23 ms |
-| Generation-to-receipt latency | p50 2,303 ms, p95 3,949 ms, max 4,383 ms |
-| Generation interval | average 2,622 ms, p50 2,501 ms, p95 3,772 ms, max 3,959 ms |
-| Server / runner RSS | 104,038,400 / 88,092,672 bytes |
-| Total benchmark duration | 74,078 ms |
+| Server-send-to-receipt latency | p50 3 ms, p95 7 ms, p99 8 ms, max 9 ms |
+| Generation interval | average 1,888 ms, p95 2,711 ms, max 6,551 ms |
+| Database transaction | average 1,852 ms, p95 2,703 ms, max 6,544 ms |
+| Transaction commit | average 905 ms, p95 1,379 ms, max 4,567 ms |
+| Profiles matched | 30 / 30 |
+| Total benchmark duration | 50,651 ms |
 
-The requested 50-client delivery guarantee passed: all clients received every delivery and server-send-to-receipt stayed below one second. The simulator cadence did **not** stay within three seconds on every delivery; its measured maximum interval was 3,959 ms and p95 was 3,772 ms. The `generationToReceipt` and database-row timestamp measures include database/application timing and are not WebSocket transport latency.
+The 50-client one-second transport target passed. This run also observed one large PostgreSQL transaction/commit tail while the 50 clients were connected; the separate strict cadence test passed without concurrent client load. Thus the cadence requirement was met in its strict 100-delivery acceptance run but is not established as a hard hosted-service guarantee under all database load and network conditions.
 
-The latest `npm run test:ws-replay` passed after the final simulator transaction change. It persisted 20 deliveries during disconnection, restarted at sequence 28, replayed 23 ordered frames to each of 10 concurrent reconnecting clients, and delivered live frames after the captured high-water mark. Missing, duplicate, out-of-order, and disconnected counts were zero. Missing and invalid cursors returned 400; malformed and oversized frames closed with 1007 and 1009.
+### Replay
 
-The separate `npm run verify:live-feed` check also passed with 30 consecutive deliveries persisted and received. Receipt intervals were 0.000, 2.556, 2.139, 2.489, 2.480, 3.210, 3.991, 2.253, 2.659, 2.256, 2.678, 2.342, 2.762, 2.256, 2.662, 2.455, 2.312, 2.480, 4.853, 2.450, 2.499, 2.202, 2.751, 2.541, 2.170, 2.502, 2.834, 2.484, and 2.230 seconds. The first 0.000 interval includes the initially replayed frame and is not a simulator cadence measurement. Across subsequent intervals, average was approximately 2.62 seconds and maximum was 4.853 seconds, independently confirming occasional misses of the three-second cadence target.
+The first post-change `npm run test:ws-replay` attempt timed out while waiting for the isolated server to become ready. A retry passed: 20 deliveries were persisted during disconnection, the server restarted at sequence 105, 10 concurrent reconnect clients each received 77 ordered replay frames and live frames after the captured high-water mark. Missing, duplicate, out-of-order, and disconnected counts were zero. Invalid/missing cursors returned 400; malformed and oversized frames closed with 1007 and 1009.
+
+`npm run verify:live-feed` had previously passed 30 deliveries, but its earlier interval sample reached 4.853 seconds before the Phase 5.1 scheduler and lifecycle changes. The strict 100-delivery result above is the latest cadence measurement.
 
 The latest local machine-readable results, when present, are written under ignored `test-results/` files:
 
 - `test-results/ws-load-latest.json`
 - `test-results/ws-replay-latest.json`
+- `test-results/cadence-latest.json`
 
 These are local test outputs and are not committed. A passing load report must include all 1,500 receipts and zero failures; partial results remain a failure.
 

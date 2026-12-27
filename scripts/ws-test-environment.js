@@ -22,7 +22,7 @@ const getPort = () => new Promise((resolve, reject) => {
   });
 });
 
-export async function withWebSocketTestServer(runTest, { replayPageSize } = {}) {
+export async function withWebSocketTestServer(runTest, { replayPageSize, environment = {} } = {}) {
   let processHandle;
   let prisma;
   let stopping = false;
@@ -34,13 +34,13 @@ export async function withWebSocketTestServer(runTest, { replayPageSize } = {}) 
       const lines = pending.split('\n'); pending = lines.pop() || '';
       for (const line of lines) {
         if (line.startsWith('Krikbuzz PostgreSQL API and WebSocket listening')) serverEvents.push(line);
-        else { try { const event = JSON.parse(line); if (event && typeof event.event === 'string') serverEvents.push({ level: event.level, event: event.event, code: event.code, retryable: event.retryable, reason: event.reason, durationMs: event.durationMs }); } catch {} }
+        else { try { const event = JSON.parse(line); if (event && typeof event.event === 'string') serverEvents.push({ level: event.level, event: event.event, code: event.code, errorClass: event.errorClass, diagnostic: event.diagnostic, source: event.source, retryable: event.retryable, reason: event.reason, durationMs: event.durationMs, seq: event.seq, intervalMs: event.intervalMs, scheduleDelayMs: event.scheduleDelayMs, simulatorProcessingMs: event.simulatorProcessingMs, lockAcquisitionMs: event.lockAcquisitionMs, matchStateReadMs: event.matchStateReadMs, lockAndStateRoundTripMs: event.lockAndStateRoundTripMs, engineAndPlayerStatsMs: event.engineAndPlayerStatsMs, deliveryAndCommentaryInsertMs: event.deliveryAndCommentaryInsertMs, predictionSettlementAndScoreboardPersistenceMs: event.predictionSettlementAndScoreboardPersistenceMs, persistenceRoundTripMs: event.persistenceRoundTripMs, transactionMs: event.transactionMs, transactionCommitMs: event.transactionCommitMs, serializationMs: event.serializationMs, broadcastMs: event.broadcastMs, broadcastRecipients: event.broadcastRecipients, eventLoopDelayMeanMs: event.eventLoopDelayMeanMs, eventLoopDelayMaxMs: event.eventLoopDelayMaxMs }); } catch {} }
       }
       if (serverEvents.length > 100) serverEvents.splice(0, serverEvents.length - 100);
     });
   };
   const port = await getPort();
-  const env = { ...process.env, DATABASE_URL: appUrl, DIRECT_URL: migrationUrl, JWT_SECRET: secret, PORT: String(port) };
+  const env = { ...process.env, DATABASE_URL: appUrl, DIRECT_URL: migrationUrl, JWT_SECRET: secret, PORT: String(port), ...environment };
   if (replayPageSize) env.WS_REPLAY_PAGE_SIZE = String(replayPageSize);
   try {
     const migration = spawnSync(process.execPath, ['scripts/prisma-cli.js', 'migrate', 'deploy'], { cwd: process.cwd(), env, stdio: 'ignore', timeout: 120_000 });

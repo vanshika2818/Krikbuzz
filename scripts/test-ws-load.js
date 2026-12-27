@@ -77,9 +77,11 @@ try {
       throw error;
     }
     clearTimeout(readyTimeout); clearTimeout(deliveryTimeout);
+    await new Promise((resolve) => setTimeout(resolve, 50));
     const missingCount = expected.reduce((total, set) => total + DELIVERY_COUNT - set.size, 0);
     const orderedGenerationTimes = [...generationTimes.entries()].sort((a, b) => a[0] - b[0]);
     const intervals = orderedGenerationTimes.slice(1).map(([, at], index) => at - orderedGenerationTimes[index][1]);
+    const profiles = getServerEvents().filter((event) => event.event === 'simulator_tick_profile' && event.seq >= firstSeq && event.seq <= targetSeq);
     report.status = 'completed';
     report.connectedClients = readyCount;
     report.sequenceRange = { first: firstSeq, last: targetSeq };
@@ -90,6 +92,13 @@ try {
     report.commitToReceipt = summary(commitLatency);
     report.databaseRowCreatedToReceipt = summary(rowCreatedLatency);
     report.generationIntervalsMs = summary(intervals);
+    report.databaseTransactionMs = summary(profiles.map((event) => event.transactionMs).filter(Number.isFinite));
+    report.lockAndStateRoundTripMs = summary(profiles.map((event) => event.lockAndStateRoundTripMs).filter(Number.isFinite));
+    report.persistenceRoundTripMs = summary(profiles.map((event) => event.persistenceRoundTripMs).filter(Number.isFinite));
+    report.transactionCommitMs = summary(profiles.map((event) => event.transactionCommitMs).filter(Number.isFinite));
+    report.engineAndPlayerStatsMs = summary(profiles.map((event) => event.engineAndPlayerStatsMs).filter(Number.isFinite));
+    report.eventLoopDelayMs = summary(profiles.map((event) => event.eventLoopDelayMaxMs).filter(Number.isFinite));
+    report.profilesMatched = profiles.length;
     report.missingDeliveries = missingCount;
     report.duplicateDeliveries = duplicateCount;
     report.outOfOrderDeliveries = outOfOrderCount;
