@@ -186,7 +186,7 @@ If DNS continues returning `EAI_AGAIN` for both connection hosts while Neon's st
 
 `Match.currentSequence` is the durable high-water mark. Every `Ball` has a globally increasing `seq` for that stable `matchId`, with a database unique constraint on `(matchId, seq)`. The simulator never uses `SELECT MAX(seq) + 1`.
 
-Each simulator tick takes a PostgreSQL transaction-scoped advisory lock for the demo match, reads the durable match/innings state, and claims or renews a short simulator lease in the `Match` row. It allocates `currentSequence + 1` while holding the lock. The same transaction inserts the delivery and commentary, updates innings score and persisted simulator JSON, settles completed-over predictions, and advances the match sequence. WebSocket publication happens only after the transaction commits.
+Each simulator tick takes a PostgreSQL transaction-scoped advisory lock namespaced by the configured database URL schema and match ID, reads the durable match/innings state, and claims or renews a short simulator lease in the `Match` row. It allocates `currentSequence + 1` while holding the lock. The same transaction inserts the delivery and commentary, updates innings score and persisted simulator JSON, settles completed-over predictions, and advances the match sequence. WebSocket publication happens only after the transaction commits. The schema comes from the URL because `current_schema()` through the Neon pooler can report `public` even for Prisma clients configured to use a temporary schema.
 
 `Match.currentCycle`, `Match.currentInnings`, and `Innings.simulatorState` restore the active batting order, batter figures, next batter index, and current-over runs when the server starts. `MatchCycle` keeps completed simulated match cycles separate. The demo ID remains `demo` while `currentSequence` continues increasing through cycles.
 
@@ -198,7 +198,7 @@ Each simulator tick takes a PostgreSQL transaction-scoped advisory lock for the 
 - Unique `(userId, matchCycleId, inningsNumber, overNumber)` prevents duplicate predictions.
 - Foreign keys tie matches to teams, cycles to matches, innings to cycles/teams, deliveries to match/cycle/innings/players, and chat/predictions/subscriptions to users.
 - `AuthSession` rows belong to users and store a UUID session ID, expiry, creation time, and revocation time. They do not store bearer tokens or password material.
-- Replay queries use `(matchId, seq)` in ascending order. The HTTP endpoint pages with `limit` (up to 500); WebSocket catch-up reads ordered pages and buffers live events until replay completes.
+- Replay queries use `(matchId, seq)` in ascending order. The HTTP endpoint pages with `limit` (up to 500); WebSocket catch-up captures a high-water sequence, reads contiguous ordered pages, and buffers live events until replay completes. See `REALTIME.md` for limits and the delivery contract.
 - Prediction settlement queries pending rows by cycle/innings/over and uses a conditional update from `PENDING` to `SETTLED`. This makes retrying settlement idempotent.
 
 ## Backup and recovery
@@ -209,4 +209,4 @@ The legacy JSON source and backup are not automatically deleted. They provide a 
 
 ## Current limitations
 
-This phase does not add Redis fan-out, distributed chat rate limiting, AI provider calls, background jobs, AI moderation, innings summaries, offline/PWA support, voice, or push notifications. The WebSocket server currently broadcasts from the single active application process; the database simulator lease prevents multiple processes from generating duplicate sequences but is not a cross-instance WebSocket pub/sub layer.
+WebSocket rooms and broadcasts remain process-local; the database simulator lease prevents multiple processes from generating duplicate sequences but is not a cross-instance pub/sub layer. The Phase 5 isolated benchmark passed its 50-client one-second transport target, but observed generation intervals reached 3.959 seconds, so the three-second delivery cadence is not guaranteed on every tick. Earlier DNS `EAI_AGAIN` errors mean hosted Neon connectivity should still be checked in the target environment. The isolated WebSocket integration scripts accept `TEST_DATABASE_URL` and use a unique schema; see `PERFORMANCE_REPORT.md`. Other deferred features include distributed chat rate limiting, AI provider calls, background jobs, AI moderation, innings summaries, offline/PWA support, voice, and push notifications.

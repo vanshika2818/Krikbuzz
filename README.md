@@ -50,12 +50,16 @@ npm run db:seed           # Idempotently create demo teams, players, match and f
 npm run db:import-json    # Import retained JSON data once or safely repeat
 npm run db:smoke          # Run the isolated PostgreSQL API/WebSocket smoke and auth checks
 npm run test:auth         # Full auth/RBAC/WebSocket suite in a temporary isolated PostgreSQL schema
+npm run test:ws-load      # 50-client / 30-delivery WebSocket SLA test in a temporary schema
+npm run test:ws-replay    # WebSocket replay/restart/protocol integration test in a temporary schema
+npm run verify:live-feed  # Observe 30 persisted deliveries and print actual simulator intervals
 npm run admin:create      # Provision one new ADMIN account from ADMIN_* environment variables
 npm run build             # Build the frontend
 npm start                 # Serve dist/ and the API from port 4000
 ```
 
 See [DATABASE.md](./DATABASE.md) for Neon configuration, the schema diagram, migration workflow, and recovery notes. See [AUTHENTICATION.md](./AUTHENTICATION.md) for sessions, roles, rate limits, and admin setup.
+See [REALTIME.md](./REALTIME.md) for WebSocket replay and lifecycle behavior and [PERFORMANCE_REPORT.md](./PERFORMANCE_REPORT.md) for measured status and isolated local PostgreSQL test setup.
 
 ## API surface
 

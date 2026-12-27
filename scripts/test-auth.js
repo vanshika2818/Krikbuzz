@@ -13,8 +13,10 @@ import { PrismaClient } from '@prisma/client';
 import { AUTH_TOKEN_AUDIENCE, AUTH_TOKEN_ISSUER } from '../server/auth.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-if (!process.env.DATABASE_URL || !process.env.DIRECT_URL) {
-  throw new Error('DATABASE_URL and DIRECT_URL are required. Auth tests use a temporary isolated PostgreSQL schema.');
+const baseDatabaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
+const baseDirectUrl = process.env.TEST_DIRECT_URL || process.env.DIRECT_URL || baseDatabaseUrl;
+if (!baseDatabaseUrl || !baseDirectUrl) {
+  throw new Error('Set TEST_DATABASE_URL (recommended) or DATABASE_URL. Auth tests use a temporary isolated PostgreSQL schema.');
 }
 
 const schema = `krikbuzz_auth_test_${randomBytes(5).toString('hex')}`;
@@ -23,9 +25,9 @@ const withSchema = (raw, targetSchema) => {
   url.searchParams.set('schema', targetSchema);
   return url.toString();
 };
-const testDatabaseUrl = withSchema(process.env.DATABASE_URL, schema);
-const testDirectUrl = withSchema(process.env.DIRECT_URL, schema);
-const cleanupUrl = withSchema(process.env.DIRECT_URL, 'public');
+const testDatabaseUrl = withSchema(baseDatabaseUrl, schema);
+const testDirectUrl = withSchema(baseDirectUrl, schema);
+const cleanupUrl = withSchema(baseDirectUrl, 'public');
 const jwtSecret = randomBytes(48).toString('base64url');
 const testEnv = {
   ...process.env,

@@ -73,4 +73,4 @@ const elapsed=Math.round(performance.now()-started);
 console.log(`SIMULATION CHECK: failures=${failures}, details=${JSON.stringify(failureKinds)}`);
 assert.equal(failures,0,`${failures} invariant failures`);
 console.log(`SIMULATED: 1000 complete matches, failures=${failures}, details=${JSON.stringify(failureKinds)}, elapsedMs=${elapsed}, ties=${distributions.ties}, meanCombinedRuns=${(distributions.runs.reduce((a,b)=>a+b,0)/1000).toFixed(1)}, meanWickets=${(distributions.wickets.reduce((a,b)=>a+b,0)/1000).toFixed(1)}`);
-console.log(`RESULT: ${passed}/35 deterministic cases passed; 1000/1000 in-memory matches passed.`);
+console.log(`RESULT: ${passed} deterministic cases passed; 1000/1000 in-memory matches passed.`);

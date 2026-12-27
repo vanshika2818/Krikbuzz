@@ -137,3 +137,17 @@ Prisma currently emits a deprecation warning for the Prisma 6 `package.json#pris
 ### Remaining action
 
 Retry `npm run db:smoke` and `npm run verify:live-feed` after DNS resolves. If `EAI_AGAIN` persists while Neon reports operational, check the local DNS resolver, VPN/firewall path, and outbound TCP 5432. The app’s connection configuration, liveness endpoint, and simulator recovery behavior are now in place.
+
+## Phase 5: WebSocket reliability and performance
+
+**Status: Reliability implementation and replay validation complete; 50-client transport SLA passes. The three-second simulator cadence is not yet met on every measured interval.**
+
+- Replaced the global `wss.clients` broadcast loop with match-specific room sets and one shared serialized frame per live event. Ball frames include top-level `seq`, generation, commit, and server-send timestamps while retaining the existing nested `ball` object.
+- Added strict WebSocket upgrade validation, ascending contiguous replay through a database high-water sequence, duplicate suppression at handoff, bounded replay/send buffers, slow-client close `1013`, malformed/oversized payload handling, allowed-origin validation, and ping/pong cleanup.
+- The browser persists a `demo`-scoped cursor and score cache, filters duplicates, detects gaps and fetches the HTTP ball pages, uses jittered reconnect, and handles network online/offline events with one connection generation.
+- Added isolated-schema `npm run test:ws-load` and `npm run test:ws-replay`, plus `docker-compose.test.yml` and `TEST_DATABASE_URL` support. Results are written under ignored `test-results/`.
+- Reduced database work inside each committed delivery, and removed per-client database reads from the normal WebSocket connect path. Reconnect replay uses a bounded recent-delivery ring and coalesces overlapping PostgreSQL page reads.
+- `npm run test:ws-load` passed with 50/50 clients and all 1,500/1,500 expected receipts, zero missing, duplicate, or out-of-order deliveries, and zero disconnects. Server-send receipt latency was p95 14 ms and max 23 ms, under the one-second target. The simulator interval average was 2,622 ms, p95 3,772 ms, max 3,959 ms, so the at-least-one-delivery-every-three-seconds target is not met consistently.
+- `npm run test:ws-replay` passed with 20 deliveries persisted while offline, 10 concurrent reconnect clients, 23 ordered replay frames each, successful post-high-water live delivery, and zero gaps, duplicates, or out-of-order deliveries. Invalid/missing cursors returned 400; malformed/oversized frames closed with 1007/1009.
+- The benchmark and replay run succeeded against temporary PostgreSQL schemas. Docker CLI is present, but Docker Compose and Docker socket access are unavailable here; Neon availability can still vary because earlier checks returned DNS `EAI_AGAIN`.
+- See [REALTIME.md](./REALTIME.md) for the replay contract and [PERFORMANCE_REPORT.md](./PERFORMANCE_REPORT.md) for the full measurements and local database setup.

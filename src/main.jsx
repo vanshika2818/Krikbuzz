@@ -3,6 +3,10 @@ import { createRoot } from 'react-dom/client';
 import './styles.css';
 
 const API_BASE = (import.meta.env.VITE_API_URL || '').replace(/\/$/, '');
+const MATCH_ID = 'demo';
+const SCORE_CACHE_KEY = `krikbuzz-score:${MATCH_ID}`;
+const SEQUENCE_KEY = `krikbuzz-seq:${MATCH_ID}`;
+const readCachedScore = () => { try { const value = JSON.parse(localStorage.getItem(SCORE_CACHE_KEY) || 'null'); return value && Number.isSafeInteger(value.seq) ? value : null; } catch { return null; } };
 const api = async (url, options = {}) => {
   const { skipAuth = false, ...requestOptions } = options;
   const token = localStorage.getItem('krikbuzz-token');
@@ -19,7 +23,8 @@ const api = async (url, options = {}) => {
 const initials = (name = 'Fan') => name.split(' ').map((n) => n[0]).join('').slice(0, 2).toUpperCase();
 
 function App() {
-  const [score, setScore] = useState(null); const scoreRef = useRef(null); const [scoreStale, setScoreStale] = useState(true); const [scoreError, setScoreError] = useState(''); const [connected, setConnected] = useState(false); const [user, setUser] = useState(null);
+  const [score, setScore] = useState(readCachedScore); const scoreRef = useRef(score); const [scoreStale, setScoreStale] = useState(true); const [scoreError, setScoreError] = useState(''); const [connected, setConnected] = useState(false); const [networkOnline, setNetworkOnline] = useState(navigator.onLine); const [user, setUser] = useState(null);
+  const lastSeqRef = useRef(Math.max(score?.seq || 0, Number(localStorage.getItem(SEQUENCE_KEY)) || 0));
   const snapshotBusyRef = useRef(false); const snapshotRetryRef = useRef(null);
   const [chat, setChat] = useState([]); const [leaderboard, setLeaderboard] = useState([]); const [message, setMessage] = useState(''); const [question, setQuestion] = useState(''); const [answer, setAnswer] = useState(''); const [authOpen, setAuthOpen] = useState(false); const [authMode, setAuthMode] = useState('login'); const [notice, setNotice] = useState(''); const [busy, setBusy] = useState(false); const [pick, setPick] = useState(null); const [activeTab, setActiveTab] = useState('live'); const [profileOpen, setProfileOpen] = useState(false); const [showPassword, setShowPassword] = useState(false);
   useEffect(() => {
@@ -39,13 +44,14 @@ function App() {
     return () => window.removeEventListener('krikbuzz:auth-expired', onExpired);
   }, []);
   useEffect(() => {
-    let stopped = false; let failures = 0;
+    let stopped = false; let failures = 0; let activeController;
     const loadSnapshot = async () => {
       if (stopped || snapshotBusyRef.current) return;
       snapshotBusyRef.current = true;
+      activeController = new AbortController();
       try {
-        const value = await api('/api/matches/demo');
-        if (!stopped && (!scoreRef.current || value.seq >= scoreRef.current.seq)) { scoreRef.current = value; setScore(value); setScoreStale(false); setScoreError(''); failures = 0; }
+        const value = await api('/api/matches/demo', { signal: activeController.signal, skipAuth: true });
+        if (!stopped && (!scoreRef.current || value.seq >= scoreRef.current.seq)) { scoreRef.current = value; setScore(value); lastSeqRef.current = Math.max(lastSeqRef.current, value.seq || 0); localStorage.setItem(SCORE_CACHE_KEY, JSON.stringify(value)); localStorage.setItem(SEQUENCE_KEY, String(lastSeqRef.current)); setScoreStale(false); setScoreError(''); failures = 0; }
         clearTimeout(snapshotRetryRef.current);
       } catch {
         if (!stopped) {
@@ -58,14 +64,62 @@ function App() {
     void loadSnapshot();
     api('/api/matches/demo/chat').then((value) => { if (!stopped) setChat(value); }).catch(() => {});
     api('/api/matches/demo/leaderboard').then((value) => { if (!stopped) setLeaderboard(value); }).catch(() => {});
-    return () => { stopped = true; clearTimeout(snapshotRetryRef.current); };
+    return () => { stopped = true; activeController?.abort(); snapshotBusyRef.current = false; clearTimeout(snapshotRetryRef.current); };
   }, []);
   useEffect(() => {
-    let socket; let retry; let closed = false; let reconnectAttempts = 0;
-    const connect = () => { const wsBase = import.meta.env.VITE_WS_URL || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`; socket = new WebSocket(`${wsBase.replace(/\/$/, '')}/ws?matchId=demo&since=${scoreRef.current?.seq || 0}`);
-      socket.onopen = () => { reconnectAttempts = 0; setConnected(true); }; socket.onclose = () => { setConnected(false); setScoreStale(true); if (!closed) { reconnectAttempts += 1; retry = setTimeout(connect, Math.min(15_000, 700 * (2 ** Math.min(reconnectAttempts, 5)))); } }; socket.onerror = () => { setConnected(false); setScoreStale(true); };
-      socket.onmessage = (e) => { try { const data = JSON.parse(e.data); if (data.score) { if (!scoreRef.current || data.score.seq >= scoreRef.current.seq) { scoreRef.current = data.score; setScore(data.score); setScoreStale(false); setScoreError(''); clearTimeout(snapshotRetryRef.current); } } if (data.type === 'ball') setScore((previous) => { if (previous && previous.seq >= data.ball.seq) return previous; const updated = { ...previous, seq: data.ball.seq, runs: data.ball.totalRuns, wickets: data.ball.totalWickets, lastBalls: [...(previous?.lastBalls || []), data.ball].slice(-12) }; scoreRef.current = updated; setScoreStale(true); return updated; }); if (data.type === 'chat') setChat((old) => old.some((item) => item.id === data.message.id) ? old : [...old.slice(-49), data.message]); } catch {} };
-    }; connect(); return () => { closed = true; clearTimeout(retry); socket?.close(); };
+    let socket; let retry; let closed = false; let reconnectAttempts = 0; let connectionGeneration = 0; let messageChain = Promise.resolve();
+    const storeScore = (value) => { scoreRef.current = value; setScore(value); localStorage.setItem(SCORE_CACHE_KEY, JSON.stringify(value)); localStorage.setItem(SEQUENCE_KEY, String(lastSeqRef.current)); };
+    const applyBall = (ball) => {
+      if (!Number.isSafeInteger(ball?.seq) || ball.seq <= lastSeqRef.current) return;
+      if (ball.seq !== lastSeqRef.current + 1) throw new Error('Live feed sequence is incomplete.');
+      lastSeqRef.current = ball.seq;
+      const previous = scoreRef.current;
+      if (previous && previous.seq >= ball.seq) { localStorage.setItem(SEQUENCE_KEY, String(lastSeqRef.current)); return; }
+      const updated = { ...previous, seq: ball.seq, runs: ball.totalRuns, wickets: ball.totalWickets, ...(ball.score ? { legalBalls: ball.score.legalBalls, extras: ball.score.extras } : {}), lastBalls: [...(previous?.lastBalls || []), ball].slice(-12) };
+      storeScore(updated);
+    };
+    const recoverThrough = async (targetSeq) => {
+      while (lastSeqRef.current < targetSeq) {
+        const page = await api(`/api/matches/${MATCH_ID}/balls?since=${lastSeqRef.current}&limit=500`, { skipAuth: true });
+        if (!page.balls.length) throw new Error('The match history is not available yet.');
+        for (const ball of page.balls) {
+          if (ball.seq > targetSeq) break;
+          if (ball.seq > lastSeqRef.current) applyBall(ball);
+        }
+      }
+    };
+    const connect = () => {
+      if (closed || !navigator.onLine) return;
+      const generation = ++connectionGeneration;
+      const wsBase = import.meta.env.VITE_WS_URL || `${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}`;
+      const activeSocket = new WebSocket(`${wsBase.replace(/\/$/, '')}/ws?matchId=${MATCH_ID}&since=${lastSeqRef.current}`);
+      socket = activeSocket;
+      activeSocket.onopen = () => { if (generation !== connectionGeneration) { activeSocket.close(); return; } reconnectAttempts = 0; setConnected(true); };
+      activeSocket.onclose = () => { if (generation !== connectionGeneration) return; setConnected(false); setScoreStale(true); if (!closed && navigator.onLine) { reconnectAttempts += 1; const base = Math.min(15_000, 700 * (2 ** Math.min(reconnectAttempts, 5))); retry = setTimeout(connect, Math.round(base * (0.75 + Math.random() * 0.5))); } };
+      activeSocket.onerror = () => { if (generation !== connectionGeneration) return; setConnected(false); setScoreStale(true); };
+      activeSocket.onmessage = (event) => {
+        if (generation !== connectionGeneration) return;
+        messageChain = messageChain.then(async () => {
+          if (generation !== connectionGeneration) return;
+          const data = JSON.parse(event.data);
+          if (data.type === 'ball') {
+            const seq = data.seq ?? data.ball?.seq;
+            if (!Number.isSafeInteger(seq)) throw new Error('Live feed delivery has an invalid sequence.');
+            if (seq > lastSeqRef.current + 1) await recoverThrough(seq - 1);
+            if (seq > lastSeqRef.current) applyBall({ ...data.ball, seq });
+          }
+          if (data.score && (!scoreRef.current || data.score.seq >= scoreRef.current.seq)) {
+            lastSeqRef.current = Math.max(lastSeqRef.current, data.score.seq || 0);
+            storeScore(data.score); setScoreStale(false); setScoreError(''); clearTimeout(snapshotRetryRef.current);
+          }
+          if (data.type === 'chat') setChat((old) => old.some((item) => item.id === data.message.id) ? old : [...old.slice(-49), data.message]);
+        }).catch(() => { setScoreStale(true); setScoreError('Recovering missing match updates…'); if (activeSocket.readyState === WebSocket.OPEN) activeSocket.close(1011, 'Sequence recovery required'); });
+      };
+    };
+    const onOffline = () => { connectionGeneration += 1; setNetworkOnline(false); setConnected(false); setScoreStale(true); clearTimeout(retry); socket?.close(); };
+    const onOnline = () => { setNetworkOnline(true); setScoreStale(true); clearTimeout(retry); reconnectAttempts = 0; connect(); };
+    window.addEventListener('offline', onOffline); window.addEventListener('online', onOnline);
+    connect(); return () => { closed = true; connectionGeneration += 1; clearTimeout(retry); clearTimeout(snapshotRetryRef.current); window.removeEventListener('offline', onOffline); window.removeEventListener('online', onOnline); socket?.close(); };
   }, []);
   const overs = score?.overs || '0.0'; const balls = score?.lastBalls || []; const nextOver = Math.floor((score?.legalBalls || 0) / 6) + ((score?.legalBalls || 0) % 6 === 0 ? 1 : 2);
   const displayBalls = useMemo(() => (score?.currentOver?.length ? score.currentOver : balls.slice(-6)).map((b) => b.wicketType || b.isWicket ? 'W' : b.type === 'WIDE' || b.extraType === 'wide' ? `${b.totalRuns ?? b.runs}Wd` : b.type === 'NO_BALL' || b.extraType === 'no-ball' ? `${b.totalRuns ?? b.runs}Nb` : b.byeRuns ? `${b.totalRuns ?? b.runs}B` : b.legByeRuns ? `${b.totalRuns ?? b.runs}Lb` : (b.totalRuns ?? b.runs) === 0 ? '·' : (b.totalRuns ?? b.runs)), [balls, score?.currentOver]);
@@ -77,7 +131,7 @@ function App() {
   const predict = (value) => run(async () => { await api('/api/matches/demo/predictions', { method: 'POST', body: JSON.stringify({ over: nextOver, bucket: value }) }); setPick(value); setNotice(`Prediction locked for over ${nextOver}.`); setLeaderboard(await api('/api/matches/demo/leaderboard')); });
   const labels = ['0–5', '6–10', '11+'];
   return <div className="app-shell">
-    <header className="topbar"><a className="brand" href="#top"><span className="brand-mark">K</span><span>krikbuzz<span className="brand-live">LIVE</span></span></a><nav className="main-nav"><a className="nav-active" href="#match">Matches</a><a href="#predictions">Predictions</a><a href="#fans">Community</a></nav><div className="top-actions"><span className={`connection ${connected ? '' : 'offline'}`}><i />{connected ? 'LIVE' : 'RECONNECTING'}</span>{user ? <div className="profile-wrap"><button className="profile" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}><span className="avatar">{initials(user.name)}</span><span>{user.name}<small>{user.role === 'admin' ? 'Administrator' : 'Fan account'}</small></span></button>{profileOpen && <div className="profile-menu" role="menu"><div className="profile-menu-name">{user.email}</div><button role="menuitem" onClick={logout} disabled={busy}>Sign out</button></div>}</div> : <button className="sign-in" onClick={() => { setAuthOpen(true); setAuthMode('login'); setNotice(''); }}>Sign in <span>↗</span></button>}<button aria-label="Toggle color theme" className="theme">☼</button></div></header>
+    <header className="topbar"><a className="brand" href="#top"><span className="brand-mark">K</span><span>krikbuzz<span className="brand-live">LIVE</span></span></a><nav className="main-nav"><a className="nav-active" href="#match">Matches</a><a href="#predictions">Predictions</a><a href="#fans">Community</a></nav><div className="top-actions"><span className={`connection ${connected ? '' : 'offline'}`}><i />{connected ? 'LIVE' : networkOnline ? 'RECONNECTING' : 'OFFLINE'}</span>{user ? <div className="profile-wrap"><button className="profile" aria-haspopup="menu" aria-expanded={profileOpen} onClick={() => setProfileOpen((open) => !open)}><span className="avatar">{initials(user.name)}</span><span>{user.name}<small>{user.role === 'admin' ? 'Administrator' : 'Fan account'}</small></span></button>{profileOpen && <div className="profile-menu" role="menu"><div className="profile-menu-name">{user.email}</div><button role="menuitem" onClick={logout} disabled={busy}>Sign out</button></div>}</div> : <button className="sign-in" onClick={() => { setAuthOpen(true); setAuthMode('login'); setNotice(''); }}>Sign in <span>↗</span></button>}<button aria-label="Toggle color theme" className="theme">☼</button></div></header>
     <main id="top"><div className="page-heading"><div><div className="eyebrow"><span className="pulse" /> MATCH CENTER <span className="slash">/</span> T20 INTERNATIONAL</div><h1>India <span>vs</span> Australia</h1><p>2nd T20I · Greenfield International Stadium, Thiruvananthapuram</p></div><button className="share" onClick={() => navigator.clipboard?.writeText(location.href)}>↗ <span>Share match</span></button></div>
       <section className="hero-grid" id="match"><article className="score-card"><div className="card-top"><span className="live-pill"><i /> LIVE NOW</span><span className="innings">{score?.innings === 2 ? "2ND INNINGS" : "1ST INNINGS"} <b>·</b> {score?.battingTeam === 'australia' ? 'AUSTRALIA BATTING' : 'INDIA BATTING'}</span></div><div className="score-layout"><div className="team-side"><div className="flag india">🇮🇳</div><b>IND</b><small>India</small></div><div className="score-center"><div className="score-number">{score ? `${score.runs}/${score.wickets}` : '—/—'}</div><div className="overs">{overs} <span>overs</span><em>·</em> RR <strong>{score?.runRate || '0.00'}</strong></div><div className="score-divider"><i /><span>LIVE SCORE</span><i /></div></div><div className="team-side right"><div className="flag aus">🇦🇺</div><b>AUS</b><small>Australia</small></div></div><div className="batting-row">{(score?.batters || []).map((player, index) => <div className="batter" key={player.name}><span className="bat-icon">{player.onStrike ? '◉' : '○'}</span><span className="batter-name">{player.name}{player.onStrike && <small>ON STRIKE</small>}</span><b>{player.runs} <small>({player.balls})</small></b></div>)}</div><div className="over-strip"><span className="over-label">THIS OVER</span><div className="ball-list">{displayBalls.slice(-6).map((ball, i) => <span className={`ball-chip ${ball === 4 || ball === 6 ? 'boundary' : ''} ${ball === 'W' ? 'wicket' : ''}`} key={`${score?.seq}-${i}`}>{ball}</span>)}</div><span className="over-total">{score?.overRuns || 0} <small>RUNS</small></span></div><div className="card-foot"><span>SIMULATED MATCH · CYCLE {score?.cycle || '—'}</span><span>{score?.matchPhase || 'POWERPLAY'} · TARGET {score?.target ?? '—'}</span></div></article>
         <aside className="side-column"><article className="commentary-card"><div className="section-kicker"><span className="mic">◖</span> THE BUZZ <span className="ai-label">AI COMMENTARY</span></div><div className="commentary-main"><div className="commentary-ball">{score?.commentary?.at(-1)?.ball || overs}</div><div><h3>{score?.commentary?.at(-1)?.text || 'The opening delivery is coming up.'}</h3><p>Live ball-by-ball · just now</p></div></div><div className="commentary-quote">“One ball can turn the whole story.”</div></article><article className="quick-stats"><div className="section-kicker">MATCH MOMENTUM <span className="dots">•••</span></div><div className="momentum"><div className="momentum-head"><span>INDIA</span><b>RUNS / OVER</b><span>AUS</span></div><div className="momentum-bars">{[29, 48, 36, 68, 52, 82, 44, 63, 35, 74, 56, 39].map((n, i) => <i key={i} style={{ height: `${n}%` }} className={i > 8 ? 'bar-hot' : ''} />)}</div><div className="momentum-foot"><span>1st over</span><span>Current over</span></div></div></article><article className="venue-card"><div className="venue-icon">⌖</div><div><b>Greenfield Stadium</b><span>Thiruvananthapuram, India</span></div><span className="weather">☀ 29°</span></article></aside></section>

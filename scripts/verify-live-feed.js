@@ -8,21 +8,35 @@ import WebSocket from 'ws';
 import { PrismaClient } from '@prisma/client';
 import { databaseErrorCode } from '../server/db.js';
 
-if (!process.env.DATABASE_URL || !process.env.DIRECT_URL) throw new Error('DATABASE_URL and DIRECT_URL are required.');
+const baseDatabaseUrl = process.env.TEST_DATABASE_URL || process.env.DATABASE_URL;
+const baseDirectUrl = process.env.TEST_DIRECT_URL || process.env.DIRECT_URL || baseDatabaseUrl;
+if (!baseDatabaseUrl || !baseDirectUrl) throw new Error('Set TEST_DATABASE_URL (recommended) or DATABASE_URL.');
 const schema = `krikbuzz_live_verify_${randomBytes(5).toString('hex')}`;
 const withSchema = (raw, name) => { const url = new URL(raw); url.searchParams.set('schema', name); return url.toString(); };
-const dbUrl = withSchema(process.env.DATABASE_URL, schema), directUrl = withSchema(process.env.DIRECT_URL, schema);
-const cleanupUrl = withSchema(process.env.DIRECT_URL, 'public');
+const dbUrl = withSchema(baseDatabaseUrl, schema), directUrl = withSchema(baseDirectUrl, schema);
+const cleanupUrl = withSchema(baseDirectUrl, 'public');
 const env = { ...process.env, DATABASE_URL: dbUrl, DIRECT_URL: directUrl, JWT_SECRET: randomBytes(48).toString('base64url'), PORT: '' };
 const getPort = () => new Promise((resolve, reject) => { const socket = createServer(); socket.once('error', reject); socket.listen(0, '127.0.0.1', () => { const port = socket.address().port; socket.close((error) => error ? reject(error) : resolve(port)); }); });
 const run = (args) => { const result = spawnSync(process.execPath, args, { cwd: process.cwd(), env, encoding: 'utf8', timeout: 120_000, stdio: 'inherit' }); if (result.status !== 0) throw Object.assign(new Error(`Isolated migration command failed (exit ${result.status ?? 'unknown'}).`), { code: result.error?.code || 'MIGRATION_FAILED' }); };
-let appProcess, prisma, cleanupPrisma, stopping = false;
+let appProcess, prisma, cleanupPrisma, stopping = false, samples = [];
+const serverEvents = [];
+const collectSafeLogs = (stream) => {
+  let pending = '';
+  stream?.on('data', (chunk) => {
+    pending += chunk.toString(); const lines = pending.split('\n'); pending = lines.pop() || '';
+    for (const line of lines) {
+      if (line.startsWith('Krikbuzz PostgreSQL API and WebSocket listening')) serverEvents.push(line);
+      else { try { const event = JSON.parse(line); if (event && typeof event.event === 'string') serverEvents.push({ level: event.level, event: event.event, code: event.code, retryable: event.retryable, reason: event.reason, durationMs: event.durationMs }); } catch {} }
+    }
+  });
+};
 try {
   console.log(`Using isolated schema ${schema}.`);
   run(['scripts/prisma-cli.js', 'migrate', 'deploy']);
   prisma = new PrismaClient({ datasources: { db: { url: dbUrl } } });
   env.PORT = String(await getPort()); const base = `http://127.0.0.1:${env.PORT}`;
-  appProcess = spawn(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, stdio: ['ignore', 'ignore', 'ignore'] });
+  appProcess = spawn(process.execPath, ['server/index.js'], { cwd: process.cwd(), env, stdio: ['ignore', 'pipe', 'pipe'] });
+  collectSafeLogs(appProcess.stdout); collectSafeLogs(appProcess.stderr);
   appProcess.on('exit', (code) => { if (!stopping && code !== 0) console.error('Isolated live-feed server exited unexpectedly.'); });
   let snapshot;
   for (let i = 0; i < 90; i += 1) {
@@ -35,9 +49,11 @@ try {
   }
   assert.ok(snapshot, 'isolated app and demo match become ready');
   const ws = new WebSocket(`ws://127.0.0.1:${env.PORT}/ws?matchId=demo&since=${snapshot.seq}`);
-  const samples = [];
+  samples = [];
   await new Promise((resolve, reject) => {
-    const timeout = setTimeout(() => reject(new Error('Timed out before 30 live deliveries arrived.')), 180_000);
+    const requestedTimeout = Number(process.env.LIVE_FEED_TIMEOUT_MS);
+    const timeoutMs = Number.isSafeInteger(requestedTimeout) && requestedTimeout > 0 ? requestedTimeout : 300_000;
+    const timeout = setTimeout(() => reject(new Error(`Timed out before 30 live deliveries arrived after ${samples.length} received.`)), timeoutMs);
     ws.on('error', reject);
     ws.on('message', (raw) => {
       const event = JSON.parse(raw.toString());
@@ -56,7 +72,7 @@ try {
   console.log(`INTERVALS_SECONDS: ${intervals.map((value) => value.toFixed(3)).join(',')}`);
   console.log(`INTERVAL_SUMMARY: min=${Math.min(...intervals).toFixed(3)} max=${Math.max(...intervals).toFixed(3)} average=${average.toFixed(3)}`);
 } catch (error) {
-  console.error(`LIVE_FEED_FAILED: ${databaseErrorCode(error)}`);
+  console.error(JSON.stringify({ liveFeedStatus: 'incomplete', code: databaseErrorCode(error), detail: error?.message || 'Verification failed.', samplesReceived: samples?.length ?? 0, lastSequence: samples?.at(-1)?.seq ?? null, serverEvents }));
   process.exitCode = 1;
 } finally {
   if (appProcess && appProcess.exitCode === null) { stopping = true; appProcess.kill('SIGTERM'); await Promise.race([once(appProcess, 'exit'), new Promise((resolve) => setTimeout(resolve, 7_000))]); if (appProcess.exitCode === null) appProcess.kill('SIGKILL'); }

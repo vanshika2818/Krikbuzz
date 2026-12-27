@@ -10,6 +10,7 @@
 node_modules/
 dist/
 coverage/
+test-results/
 .vite/
 
 # Local data and database backups

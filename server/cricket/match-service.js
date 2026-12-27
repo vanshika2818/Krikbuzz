@@ -1,4 +1,5 @@
 import { demoTeams, commentaryFor, initialSimulatorState } from '../demo-data.js';
+import { databaseSchema } from '../database-config.js';
 import { applyDelivery, createInningsState, matchResult, startNextOver } from './engine.js';
 import { generateOutcome, seededRandom } from './outcomes.js';
 import { summarizeInnings } from './stats.js';
@@ -23,7 +24,7 @@ const stateFor = (innings, match) => {
 };
 
 export function serializeBall(ball) {
-  return { matchId: ball.matchId, cycle: ball.matchCycle.cycleNumber, seq: ball.seq, innings: ball.innings.inningsNumber,
+  return { matchId: ball.matchId, cycle: ball.matchCycle.cycleNumber, seq: ball.seq, persistedAt: ball.createdAt instanceof Date ? ball.createdAt.getTime() : null, innings: ball.innings.inningsNumber,
     over: ball.over, ball: `${ball.over}.${ball.ballNumber}`, ballNumber: ball.ballNumber, batsman: ball.batter.name,
     nonStriker: ball.nonStriker?.name || null, bowler: ball.bowler.name, batRuns: ball.batterRuns, runs: ball.totalRuns,
     extraType: ball.deliveryType === 'LEGAL' ? null : ball.deliveryType.toLowerCase().replace('_', '-'), isWicket: ball.isWicket,
@@ -89,15 +90,23 @@ async function advanceLifecycle(tx, match, cycle, innings) {
   return { created, cycle: nextCycle, match: { ...match, currentCycle: nextCycleNumber, currentInnings: 1 }, completedCycle: { cycle: cycle.cycleNumber, result: result.result, winnerTeamId, margin: result.margin } };
 }
 
-export async function generateBall(prisma, instanceId, matchId = 'demo') {
+export async function generateBall(prisma, instanceId, matchId = 'demo', onSkip = () => {}) {
+  const generatedAt = Date.now();
   const committed = await prisma.$transaction(async (tx) => {
-    const [{ locked }] = await tx.$queryRaw`SELECT pg_try_advisory_xact_lock(hashtext(${`krikbuzz-simulator:${matchId}`})) AS locked`;
-    if (!locked) return null;
-    let match = await tx.match.findUnique({ where: { id: matchId } }); if (!match) throw new Error(`Match ${matchId} has not been seeded.`);
-    const now = new Date(); if (match.simulatorLeaseUntil > now && match.simulatorLeaseOwner !== instanceId) return null;
-    let cycle = await tx.matchCycle.findUnique({ where: { matchId_cycleNumber: { matchId, cycleNumber: match.currentCycle } } });
-    let innings = await tx.innings.findUnique({ where: { matchCycleId_inningsNumber: { matchCycleId: cycle.id, inningsNumber: match.currentInnings } } });
-    if (!innings) throw new Error(`Match ${matchId} is missing its current innings.`);
+    const [{ locked }] = await tx.$queryRaw`SELECT pg_try_advisory_xact_lock(hashtextextended(${`${databaseSchema}:krikbuzz-simulator:${matchId}`}, 0)) AS locked`;
+    if (!locked) { onSkip('ADVISORY_LOCK_BUSY'); return null; }
+    const schemaIdentifier = `"${databaseSchema.replaceAll('"', '""')}"`;
+    const stateRows = await tx.$queryRawUnsafe(`
+      SELECT row_to_json(m) AS match, row_to_json(c) AS cycle, row_to_json(i) AS innings
+      FROM ${schemaIdentifier}."Match" m
+      JOIN ${schemaIdentifier}."MatchCycle" c ON c."matchId" = m."id" AND c."cycleNumber" = m."currentCycle"
+      JOIN ${schemaIdentifier}."Innings" i ON i."matchCycleId" = c."id" AND i."inningsNumber" = m."currentInnings"
+      WHERE m."id" = $1
+      LIMIT 1`, matchId);
+    if (!stateRows.length) throw new Error(`Match ${matchId} has not been seeded.`);
+    let { match, cycle, innings } = stateRows[0];
+    match = { ...match, simulatorLeaseUntil: match.simulatorLeaseUntil ? new Date(match.simulatorLeaseUntil) : null };
+    const now = new Date(); if (match.simulatorLeaseUntil > now && match.simulatorLeaseOwner !== instanceId) { onSkip('SIMULATOR_LEASE_HELD'); return null; }
     if (innings.status === 'COMPLETED') { const advanced = await advanceLifecycle(tx, match, cycle, innings); return { lifecycle: true, seq: match.currentSequence, cycle: advanced.match.currentCycle, innings: advanced.match.currentInnings, completedCycle: advanced.completedCycle }; }
     let state = stateFor(innings, match);
     if (state.complete) { await tx.innings.update({ where: { id: innings.id }, data: { status: 'COMPLETED', simulatorState: state } }); const advanced = await advanceLifecycle(tx, match, cycle, innings); return { lifecycle: true, seq: match.currentSequence, cycle: advanced.match.currentCycle, innings: advanced.match.currentInnings, completedCycle: advanced.completedCycle }; }
@@ -128,17 +137,41 @@ export async function generateBall(prisma, instanceId, matchId = 'demo') {
       deliveryType: applied.delivery.type, isLegal: applied.delivery.isLegal, isWicket: Boolean(applied.delivery.wicketType), wicketType: applied.delivery.wicketType,
       dismissedPlayerId: dismissed?.id || null, freeHitBefore: applied.delivery.freeHitBefore, freeHitAfter: applied.delivery.freeHitAfter,
       scoreAfterBall: { runs: state.score, legalBalls: state.legalBalls, overRuns: state.currentOverRuns, extras: state.extras, freeHit: state.freeHit }, wicketsAfterBall: state.wickets };
-    const row = await tx.ball.create({ data, include: { batter: true, nonStriker: true, bowler: true, dismissedPlayer: true, matchCycle: { select: { cycleNumber: true } }, innings: { select: { inningsNumber: true } } } });
+    const row = await tx.ball.create({ data });
     const text = commentaryFor({ batsman: batter.name, bowler: bowler.name, batRuns: applied.delivery.batRuns, runs: totalRuns, isWicket: Boolean(applied.delivery.wicketType) });
     await tx.commentary.create({ data: { ballId: row.id, inningsId: innings.id, text } });
-    if (applied.overComplete) await tx.$executeRaw`UPDATE "Prediction" SET "actualRuns" = ${state.previousOverRuns}, "settlementStatus" = 'SETTLED', "awardedPoints" = CASE WHEN "bucket" = 'RUNS_0_5' AND ${state.previousOverRuns} <= 5 THEN 10 WHEN "bucket" = 'RUNS_6_10' AND ${state.previousOverRuns} BETWEEN 6 AND 10 THEN 10 WHEN "bucket" = 'RUNS_11_PLUS' AND ${state.previousOverRuns} >= 11 THEN 10 ELSE 0 END WHERE "matchCycleId" = ${cycle.id} AND "inningsNumber" = ${innings.inningsNumber} AND "overNumber" = ${applied.delivery.over + 1} AND "settlementStatus" = 'PENDING'`;
-    await tx.innings.update({ where: { id: innings.id }, data: { runs: state.score, wickets: state.wickets, legalBalls: state.legalBalls, status: state.complete ? 'COMPLETED' : 'IN_PROGRESS', simulatorState: state } });
-    await tx.match.update({ where: { id: matchId }, data: { currentSequence: nextSequence, simulatorLeaseOwner: instanceId, simulatorLeaseUntil: new Date(Date.now() + 5_000) } });
-    return { ball: serializeBall(row), commentary: { seq: nextSequence, ball: `${applied.delivery.over}.${applied.delivery.ballNumber}`, text }, wicket: applied.delivery.wicketType ? { player: dismissed?.name, type: applied.delivery.wicketType } : null, overComplete: applied.overComplete, inningsComplete: state.complete, seq: nextSequence };
+    const updateResult = await tx.$queryRawUnsafe(`
+      WITH settled_predictions AS (
+        UPDATE ${schemaIdentifier}."Prediction"
+        SET "actualRuns" = $2, "settlementStatus" = 'SETTLED',
+            "awardedPoints" = CASE WHEN "bucket" = 'RUNS_0_5' AND $2 <= 5 THEN 10
+              WHEN "bucket" = 'RUNS_6_10' AND $2 BETWEEN 6 AND 10 THEN 10
+              WHEN "bucket" = 'RUNS_11_PLUS' AND $2 >= 11 THEN 10 ELSE 0 END
+        WHERE $1::boolean AND "matchCycleId" = $3 AND "inningsNumber" = $4
+          AND "overNumber" = $5 AND "settlementStatus" = 'PENDING'
+        RETURNING 1
+      ), updated_innings AS (
+        UPDATE ${schemaIdentifier}."Innings"
+        SET "runs" = $6, "wickets" = $7, "legalBalls" = $8,
+            "status" = $9::${schemaIdentifier}."InningsStatus", "simulatorState" = $10::jsonb
+        WHERE "id" = $11 RETURNING 1
+      ), updated_match AS (
+        UPDATE ${schemaIdentifier}."Match"
+        SET "currentSequence" = $12, "simulatorLeaseOwner" = $13,
+            "simulatorLeaseUntil" = $14, "updatedAt" = NOW()
+        WHERE "id" = $15 RETURNING 1
+      )
+      SELECT (SELECT count(*)::int FROM updated_innings) AS innings_updated,
+             (SELECT count(*)::int FROM updated_match) AS match_updated`,
+    applied.overComplete, state.previousOverRuns, cycle.id, innings.inningsNumber, applied.delivery.over + 1,
+    state.score, state.wickets, state.legalBalls, state.complete ? 'COMPLETED' : 'IN_PROGRESS', JSON.stringify(state), innings.id,
+    nextSequence, instanceId, new Date(Date.now() + 5_000), matchId);
+    if (updateResult[0]?.innings_updated !== 1 || updateResult[0]?.match_updated !== 1) throw Object.assign(new Error('Simulator state update was incomplete.'), { code: 'SIMULATOR_UPDATE_INCOMPLETE' });
+    const serialized = serializeBall({ ...row, matchCycle: { cycleNumber: cycle.cycleNumber }, innings: { inningsNumber: innings.inningsNumber }, batter: { name: batter.name }, nonStriker: state.batters[applied.delivery.nonStrikerId] ? { name: allPlayers.get(applied.delivery.nonStrikerId)?.name } : null, bowler: { name: bowler.name }, dismissedPlayer: dismissed ? { name: dismissed.name } : null });
+    return { ball: serialized, commentary: { seq: nextSequence, ball: `${applied.delivery.over}.${applied.delivery.ballNumber}`, text }, wicket: applied.delivery.wicketType ? { player: dismissed?.name, type: applied.delivery.wicketType } : null, overComplete: applied.overComplete, overRuns: state.previousOverRuns, inningsComplete: state.complete, inningsNumber: innings.inningsNumber, seq: nextSequence };
   }, { maxWait: 10_000, timeout: 30_000 });
   if (!committed) return null;
-  if (committed.lifecycle) return { ...committed, score: await getScore(prisma, matchId) };
-  return { ...committed, score: await getScore(prisma, matchId) };
+  return { ...committed, generatedAt, committedAt: Date.now() };
 }
 
 export const predictionBucketFromIndex = (index) => ['RUNS_0_5', 'RUNS_6_10', 'RUNS_11_PLUS'][index];

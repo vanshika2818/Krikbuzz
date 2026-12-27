@@ -26,7 +26,9 @@
     "test:cricket": "node scripts/test-cricket.js",
     "test:db-reliability": "node scripts/test-db-reliability.js",
     "verify:live-feed": "node scripts/verify-live-feed.js",
-    "test:db-outage": "node scripts/test-db-outage.js"
+    "test:db-outage": "node scripts/test-db-outage.js",
+    "test:ws-load": "node scripts/test-ws-load.js",
+    "test:ws-replay": "node scripts/test-ws-replay.js"
   },
   "prisma": {
     "seed": "node prisma/seed.js"

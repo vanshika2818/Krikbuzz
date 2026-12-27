@@ -1,5 +1,8 @@
 import 'dotenv/config';
 import { PrismaClient } from '@prisma/client';
+import { databaseSchema } from './database-config.js';
+
+export { databaseSchema };
 
 if (!process.env.DATABASE_URL) {
   throw new Error('DATABASE_URL is required. Configure PostgreSQL before starting Krikbuzz; JSON fallback is disabled.');

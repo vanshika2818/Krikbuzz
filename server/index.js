@@ -21,10 +21,21 @@ server.on('error', (error) => {
   if (!server.listening) { shuttingDown = true; process.exitCode = 1; }
 });
 const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 });
+const rooms = new Map([['demo', new Set()]]);
+const MAX_SOCKET_BUFFER_BYTES = 512 * 1024;
+const MAX_CATCHUP_EVENTS = 2_048;
+const MAX_CATCHUP_BYTES = 1 * 1024 * 1024;
+const MAX_CACHED_BALLS = 1_000;
+const MAX_REPLAY_PAGE_CACHE = 100;
+const requestedReplayPageSize = Number(process.env.WS_REPLAY_PAGE_SIZE);
+const REPLAY_PAGE_SIZE = Number.isSafeInteger(requestedReplayPageSize) && requestedReplayPageSize > 0 ? Math.min(500, requestedReplayPageSize) : 500;
+const HEARTBEAT_INTERVAL_MS = 30_000;
 const port = Number(process.env.PORT || 4000);
 const secret = process.env.JWT_SECRET;
 const matchId = 'demo';
 const instanceId = `${process.pid}-${randomUUID()}`;
+const recentBallPayloads = new Map();
+const replayPageCache = new Map();
 const allowedOrigins = new Set((process.env.CORS_ORIGINS || 'http://localhost:5173,http://127.0.0.1:5173')
   .split(',').map((origin) => origin.trim()).filter(Boolean));
 const recentChat = new Map();
@@ -34,8 +45,17 @@ const loginRateLimit = rateLimit({ limit: 10, windowMs: 15 * 60_000, message: 'T
 let simulatorTimer;
 let shuttingDown = false;
 let demoReady = false;
+let demoBootstrapPromise;
 let simulatorFailures = 0;
+let lastSimulatorSkipLog = 0;
+let lastSimulatorSkipReason = '';
 let readinessProbe;
+let scoreRefreshRequest = 0;
+let scoreRefreshCompleted = 0;
+let scoreRefreshRunning = false;
+let lastPublishedScoreSeq = -1;
+let latestCommittedSeq = 0;
+let latestScoreSnapshot = null;
 
 app.disable('x-powered-by');
 app.use(express.json({ limit: '16kb' }));
@@ -54,17 +74,122 @@ app.use((req, res, next) => {
   next();
 });
 
+const closeSlowClient = (ws) => {
+  if (ws.readyState === ws.OPEN || ws.readyState === ws.CONNECTING) ws.close(1013, 'Client fell behind; reconnect with the last sequence.');
+};
+const sendFrame = (ws, frame, sequence = null) => {
+  if (ws.readyState !== ws.OPEN) return false;
+  if (ws.bufferedAmount > MAX_SOCKET_BUFFER_BYTES) { closeSlowClient(ws); return false; }
+  if (sequence != null && sequence <= ws.lastSentSeq) return true;
+  if (sequence != null && sequence !== ws.lastSentSeq + 1) { closeSlowClient(ws); return false; }
+  ws.send(frame);
+  if (sequence != null) ws.lastSentSeq = sequence;
+  return true;
+};
+const makeFrame = (type, payload) => {
+  const seq = type === 'ball' ? payload.ball?.seq : null;
+  const serverSentAt = Date.now();
+  const serverGeneratedAt = seq == null ? null : (Number.isSafeInteger(payload.serverGeneratedAt) ? payload.serverGeneratedAt : serverSentAt);
+  const serverCommittedAt = seq == null ? null : (Number.isSafeInteger(payload.serverCommittedAt) ? payload.serverCommittedAt : serverSentAt);
+  return { seq, serverGeneratedAt, serverCommittedAt, text: JSON.stringify({ type, ...payload, ...(seq == null ? {} : { seq, serverGeneratedAt, serverCommittedAt, serverSentAt }) }) };
+};
 const transmit = (ws, type, payload) => {
-  if (ws.readyState !== ws.OPEN) return;
-  ws.send(JSON.stringify({ type, ...payload }));
+  const frame = makeFrame(type, payload);
+  return sendFrame(ws, frame.text, frame.seq);
 };
 const send = (ws, type, payload) => {
   if (ws.readyState !== ws.OPEN) return;
-  if (ws.catchingUp) { ws.catchupBuffer.push({ type, payload }); return; }
-  transmit(ws, type, payload);
+  const frame = makeFrame(type, payload);
+  if (ws.catchingUp) {
+    const bytes = Buffer.byteLength(frame.text);
+    if (ws.catchupBuffer.length >= MAX_CATCHUP_EVENTS || ws.catchupBufferBytes + bytes > MAX_CATCHUP_BYTES) { closeSlowClient(ws); return; }
+    ws.catchupBuffer.push(frame);
+    ws.catchupBufferBytes += bytes;
+    return;
+  }
+  sendFrame(ws, frame.text, frame.seq);
 };
 const broadcast = (type, payload) => {
-  for (const ws of wss.clients) if (ws.matchId === matchId) send(ws, type, payload);
+  const frame = makeFrame(type, payload);
+  if (type === 'ball' && Number.isSafeInteger(frame.seq)) {
+    recentBallPayloads.set(frame.seq, { ball: payload.ball, generatedAt: frame.serverGeneratedAt, committedAt: frame.serverCommittedAt });
+    while (recentBallPayloads.size > MAX_CACHED_BALLS) recentBallPayloads.delete(recentBallPayloads.keys().next().value);
+  }
+  for (const ws of rooms.get(matchId) || []) {
+    if (ws.readyState !== ws.OPEN) continue;
+    if (ws.catchingUp) {
+      const bytes = Buffer.byteLength(frame.text);
+      if (ws.catchupBuffer.length >= MAX_CATCHUP_EVENTS || ws.catchupBufferBytes + bytes > MAX_CATCHUP_BYTES) { closeSlowClient(ws); continue; }
+      ws.catchupBuffer.push(frame);
+      ws.catchupBufferBytes += bytes;
+      continue;
+    }
+    sendFrame(ws, frame.text, frame.seq);
+  }
+};
+const replayPage = async (cursor, highWatermark) => {
+  const key = `${cursor}:${highWatermark}`;
+  const existing = replayPageCache.get(key);
+  if (existing && existing.expiresAt > Date.now()) return existing.promise || existing.rows;
+  const entry = { expiresAt: Date.now() + 1_000, promise: null, rows: null };
+  entry.promise = prisma.ball.findMany({
+    where: { matchId, seq: { gt: cursor, lte: highWatermark } },
+    orderBy: { seq: 'asc' }, take: REPLAY_PAGE_SIZE,
+    include: { batter: true, nonStriker: true, bowler: true, matchCycle: { select: { cycleNumber: true } }, innings: { select: { inningsNumber: true } } },
+  }).then((rows) => { entry.rows = rows; entry.promise = null; return rows; }).catch((error) => { replayPageCache.delete(key); throw error; });
+  replayPageCache.set(key, entry);
+  while (replayPageCache.size > MAX_REPLAY_PAGE_CACHE) replayPageCache.delete(replayPageCache.keys().next().value);
+  return entry.promise;
+};
+const scheduleScoreSnapshot = () => {
+  scoreRefreshRequest += 1;
+  if (scoreRefreshRunning || shuttingDown) return;
+  scoreRefreshRunning = true;
+  void (async () => {
+    try {
+      while (!shuttingDown && scoreRefreshCompleted < scoreRefreshRequest) {
+        const requestVersion = scoreRefreshRequest;
+        const score = await getScore(prisma, matchId);
+        if (score && score.seq >= lastPublishedScoreSeq) {
+          latestScoreSnapshot = score;
+          broadcast('score', { score });
+          lastPublishedScoreSeq = score.seq;
+        }
+        scoreRefreshCompleted = requestVersion;
+      }
+    } catch (error) {
+      logDatabaseFailure('score_snapshot_refresh_failed', error);
+    } finally {
+      scoreRefreshRunning = false;
+      if (!shuttingDown && scoreRefreshCompleted < scoreRefreshRequest) {
+        const retry = setTimeout(scheduleScoreSnapshot, 1_000);
+        retry.unref();
+      }
+    }
+  })();
+};
+const ensureDemoReady = () => {
+  if (demoReady) return Promise.resolve();
+  if (!demoBootstrapPromise) {
+    demoBootstrapPromise = retryTransientDatabase(() => ensureDemo(prisma), { attempts: 3, baseDelayMs: 300, maxDelayMs: 1_500 })
+      .then((match) => {
+        latestCommittedSeq = match.currentSequence;
+        demoReady = true;
+        scheduleScoreSnapshot();
+      })
+      .catch((error) => { demoBootstrapPromise = undefined; throw error; });
+  }
+  return demoBootstrapPromise;
+};
+const publishCommittedResult = (result) => {
+  if (Number.isSafeInteger(result.seq)) latestCommittedSeq = Math.max(latestCommittedSeq, result.seq);
+  if (result.ball) broadcast('ball', { ball: result.ball, serverGeneratedAt: result.generatedAt, serverCommittedAt: result.committedAt });
+  if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
+  if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.overRuns });
+  if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.inningsNumber });
+  if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
+  if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+  scheduleScoreSnapshot();
 };
 const dbError = (error, res) => {
   if (error?.code === 'P2002') return res.status(409).json({ error: 'That record already exists.' });
@@ -315,61 +440,118 @@ app.post('/api/matches/:id/simulate', requireAuth, requireRole('admin'), async (
       if (!result) await new Promise((resolve) => setTimeout(resolve, 200));
     }
     if (!result) return res.status(409).json({ error: 'The simulator is currently owned by another server instance.' });
-    if (result.ball) broadcast('ball', { ball: result.ball });
-    if (result.score) broadcast('score', { score: result.score });
-    if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
-    if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.score?.previousOverRuns });
-    if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.score?.innings });
-    if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
-    if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+    publishCommittedResult(result);
     res.json({ ok: true, seq: result.seq, transition: Boolean(result.lifecycle) });
   } catch (error) { dbError(error, res); }
 });
 
 server.on('upgrade', (req, socket, head) => {
-  const url = new URL(req.url, 'http://localhost');
-  if (url.pathname !== '/ws' || url.searchParams.get('matchId') !== matchId) return socket.destroy();
-  const since = Number(url.searchParams.get('since') || 0);
-  if (!Number.isSafeInteger(since) || since < 0) return socket.destroy();
+  let url;
+  try { url = new URL(req.url, 'http://localhost'); } catch { return rejectUpgrade(socket, 400, 'Bad Request'); }
+  if (url.pathname !== '/ws') return rejectUpgrade(socket, 404, 'Not Found');
+  const origin = req.headers.origin;
+  if (origin && !allowedOrigins.has(origin)) return rejectUpgrade(socket, 403, 'Forbidden');
+  if ([...url.searchParams.keys()].some((key) => !['matchId', 'since'].includes(key)) ||
+      url.searchParams.getAll('matchId').length !== 1 || url.searchParams.getAll('since').length !== 1) {
+    return rejectUpgrade(socket, 400, 'Bad Request');
+  }
+  if (url.searchParams.get('matchId') !== matchId) return rejectUpgrade(socket, 404, 'Not Found');
+  const rawSince = url.searchParams.get('since');
+  if (!/^(0|[1-9]\d*)$/.test(rawSince || '')) return rejectUpgrade(socket, 400, 'Bad Request');
+  const since = Number(rawSince);
+  if (!Number.isSafeInteger(since)) return rejectUpgrade(socket, 400, 'Bad Request');
   wss.handleUpgrade(req, socket, head, (ws) => {
     ws.matchId = matchId;
     ws.catchingUp = true;
     ws.catchupBuffer = [];
+    ws.catchupBufferBytes = 0;
+    ws.lastSentSeq = since;
     wss.emit('connection', ws, req, since);
   });
 });
 
+function rejectUpgrade(socket, status, reason) {
+  if (socket.destroyed) return;
+  socket.end(`HTTP/1.1 ${status} ${reason}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`);
+}
+
 wss.on('connection', (ws, _req, since) => {
+  rooms.get(matchId).add(ws);
+  ws.isAlive = true;
+  ws.on('pong', () => { ws.isAlive = true; });
+  ws.on('error', () => {});
+  ws.on('message', (raw) => {
+    try { JSON.parse(raw.toString()); }
+    catch { ws.close(1007, 'Malformed JSON message.'); return; }
+    ws.close(1008, 'This match feed is read-only.');
+  });
+  ws.once('close', () => {
+    rooms.get(ws.matchId)?.delete(ws);
+    ws.catchupBuffer.length = 0;
+    ws.catchupBufferBytes = 0;
+  });
   void (async () => {
     try {
-      const match = await prisma.match.findUnique({ where: { id: matchId }, select: { currentSequence: true } });
-      if (!match) throw new Error('Demo match is not seeded.');
-      const highWatermark = match.currentSequence;
+      await ensureDemoReady();
+      const highWatermark = latestCommittedSeq;
+      if (since > highWatermark) {
+        transmit(ws, 'error', { code: 'CURSOR_AHEAD', message: 'The requested sequence is newer than this match.' });
+        ws.close(1008, 'Invalid sequence cursor.');
+        return;
+      }
       transmit(ws, 'status', { connected: true, latestSeq: highWatermark });
       let cursor = since;
-      while (cursor < highWatermark && ws.readyState === ws.OPEN) {
-        const rows = await prisma.ball.findMany({
-          where: { matchId, seq: { gt: cursor, lte: highWatermark } },
-          orderBy: { seq: 'asc' }, take: 500,
-          include: { batter: true, nonStriker: true, bowler: true, matchCycle: { select: { cycleNumber: true } }, innings: { select: { inningsNumber: true } } },
-        });
-        if (!rows.length) break;
-        for (const row of rows) transmit(ws, 'ball', { ball: serializeBall(row) });
-        cursor = rows.at(-1).seq;
+      const firstCachedSeq = recentBallPayloads.keys().next().value;
+      const replayCount = highWatermark - cursor;
+      let canReplayFromMemory = replayCount === 0 || (firstCachedSeq != null && cursor + 1 >= firstCachedSeq && replayCount <= recentBallPayloads.size);
+      if (canReplayFromMemory && replayCount > 0) {
+        for (let seq = cursor + 1; seq <= highWatermark; seq += 1) if (!recentBallPayloads.has(seq)) { canReplayFromMemory = false; break; }
       }
-      const snapshot = await getScore(prisma, matchId);
-      transmit(ws, 'snapshot', { score: snapshot });
+      if (canReplayFromMemory) {
+        while (cursor < highWatermark && ws.readyState === ws.OPEN) {
+          const cached = recentBallPayloads.get(cursor + 1);
+          if (!cached || !transmit(ws, 'ball', { ball: cached.ball, serverGeneratedAt: cached.generatedAt, serverCommittedAt: cached.committedAt })) throw Object.assign(new Error('Replay cache is missing a sequence.'), { code: 'REPLAY_GAP' });
+          cursor += 1;
+        }
+      } else {
+        while (cursor < highWatermark && ws.readyState === ws.OPEN) {
+          const rows = await replayPage(cursor, highWatermark);
+          if (!rows.length || rows[0].seq !== cursor + 1) throw Object.assign(new Error('Replay history contains a sequence gap.'), { code: 'REPLAY_GAP' });
+          for (const row of rows) {
+            if (row.seq !== cursor + 1) throw Object.assign(new Error('Replay history contains a sequence gap.'), { code: 'REPLAY_GAP' });
+            const ball = serializeBall(row);
+            if (!transmit(ws, 'ball', { ball, serverGeneratedAt: ball.persistedAt, serverCommittedAt: ball.persistedAt })) return;
+            cursor = row.seq;
+          }
+        }
+      }
+      if (ws.readyState !== ws.OPEN) return;
+      if (cursor !== highWatermark) throw Object.assign(new Error('Replay did not reach its high-water sequence.'), { code: 'REPLAY_GAP' });
+      if (latestScoreSnapshot) transmit(ws, 'snapshot', { score: latestScoreSnapshot });
       const buffered = ws.catchupBuffer;
       ws.catchupBuffer = [];
+      ws.catchupBufferBytes = 0;
+      for (const event of buffered) if (!sendFrame(ws, event.text, event.seq)) return;
       ws.catchingUp = false;
-      for (const event of buffered) send(ws, event.type, event.payload);
     } catch (error) {
       logDatabaseFailure('websocket_catchup_failed', error);
-      transmit(ws, 'error', { message: 'Could not replay the match feed.' });
-      ws.close(1011, 'Replay failed');
+      if (ws.readyState === ws.OPEN) {
+        transmit(ws, 'error', { message: 'Could not replay the match feed. Reconnect using the last received sequence.' });
+        ws.close(error?.code === 'REPLAY_GAP' ? 1013 : 1011, 'Replay unavailable');
+      }
     }
   })();
 });
+
+const heartbeatTimer = setInterval(() => {
+  for (const ws of wss.clients) {
+    if (!ws.isAlive) { ws.terminate(); continue; }
+    if (ws.readyState !== ws.OPEN) continue;
+    ws.isAlive = false;
+    ws.ping();
+  }
+}, HEARTBEAT_INTERVAL_MS);
+heartbeatTimer.unref();
 
 const distDir = path.join(here, '..', 'dist');
 if (existsSync(distDir)) {
@@ -391,20 +573,21 @@ async function main() {
 }
 
 async function runSimulatorTick() {
+  const tickStartedAt = Date.now();
   try {
-    if (!demoReady) {
-      await retryTransientDatabase(() => ensureDemo(prisma), { attempts: 3, baseDelayMs: 300, maxDelayMs: 1_500 });
-      demoReady = true;
+    await ensureDemoReady();
+    let skipReason = 'UNKNOWN';
+    const result = await generateBall(prisma, instanceId, matchId, (reason) => { skipReason = reason; });
+    if (!result) {
+      if (skipReason !== lastSimulatorSkipReason || Date.now() - lastSimulatorSkipLog > 10_000) {
+        console.warn(JSON.stringify({ level: 'warn', event: 'simulator_tick_skipped', reason: skipReason }));
+        lastSimulatorSkipReason = skipReason; lastSimulatorSkipLog = Date.now();
+      }
+      return;
     }
-    const result = await generateBall(prisma, instanceId, matchId);
-    if (!result || shuttingDown) return;
-    if (result.ball) broadcast('ball', { ball: result.ball });
-    if (result.score) broadcast('score', { score: result.score });
-    if (result.wicket) broadcast('wicket', { ...result.wicket, seq: result.seq });
-    if (result.overComplete) broadcast('over_complete', { seq: result.seq, runs: result.score?.previousOverRuns });
-    if (result.inningsComplete) broadcast('innings_complete', { seq: result.seq, innings: result.score?.innings });
-    if (result.completedCycle) broadcast('match_complete', { ...result.completedCycle, seq: result.seq });
-    if (result.lifecycle) broadcast('match_started', { cycle: result.cycle, innings: result.innings, seq: result.seq });
+    if (shuttingDown) return;
+    if (Date.now() - tickStartedAt > 1_000) console.warn(JSON.stringify({ level: 'warn', event: 'simulator_tick_slow', durationMs: Date.now() - tickStartedAt }));
+    publishCommittedResult(result);
     simulatorFailures = 0;
   } catch (error) {
     simulatorFailures += 1;
@@ -412,7 +595,7 @@ async function runSimulatorTick() {
   } finally {
     if (!shuttingDown) {
       const exponential = Math.min(30_000, 2_500 * (2 ** Math.min(simulatorFailures, 4)));
-      const delay = simulatorFailures ? Math.round(exponential * (0.8 + Math.random() * 0.4)) : 2_500;
+      const delay = simulatorFailures ? Math.round(exponential * (0.8 + Math.random() * 0.4)) : Math.max(0, 2_500 - (Date.now() - tickStartedAt));
       simulatorTimer = setTimeout(runSimulatorTick, delay);
     }
   }
@@ -422,6 +605,7 @@ async function shutdown() {
   if (shuttingDown) return;
   shuttingDown = true;
   clearTimeout(simulatorTimer);
+  clearInterval(heartbeatTimer);
   for (const ws of wss.clients) ws.close(1001, 'Server shutting down');
   server.close(async () => {
     await prisma.match.updateMany({
